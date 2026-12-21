@@ -25,8 +25,6 @@ DEFAULT_ATTEMPTS = 5
 INTERVAL = 600
 STALE_DATE_INTERVAL = 60
 STALE_DATE_QUICK_RETRIES = 3
-TRACK_MISMATCH_INTERVAL = 45
-TRACK_MISMATCHES = {"different_tracks", "different_order"}
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 logger = logging.getLogger(__name__)
 
@@ -122,19 +120,11 @@ def _failure_detail(run: dict) -> str | None:
     reason = run.get("reason")
     failed_check = (run.get("diagnostics") or {}).get("failed_check")
     details = {
-        "different_tracks": "洛雪与 QQ 返回的曲目不同",
-        "different_order": "洛雪与 QQ 的曲目相同，但顺序不同",
-        "lx_page_mtime_mismatch": "洛雪分页返回的更新时间不一致",
-        "lx_incomplete_page": "洛雪返回的分页曲目不完整",
-        "lx_track_count": "洛雪返回的曲目数未通过 30 首校验",
-        "qq_track_count": "QQ 返回的曲目数未通过 30 首校验",
-        "lx_incomplete": "洛雪标记返回的歌单不完整",
-        "lx_missing_track_id": "洛雪返回的曲目缺少标识",
-        "qq_missing_track_id": "QQ 返回的曲目缺少标识",
-        "lx_request_failed": "洛雪歌单请求失败",
+        "qq_empty": "QQ 返回空歌单，保留上次有效歌单",
+        "qq_no_valid_tracks": "QQ 返回的曲目均缺少有效 ID，保留上次有效歌单",
         "qq_request_failed": "QQ 歌单请求失败",
         "qq_api_error": "QQ 歌单接口返回错误",
-        "lx_invalid_mtime": "洛雪返回的更新时间无效",
+        "qq_invalid_response": "QQ 歌单响应缺少有效的曲目列表",
         "qq_invalid_mtime": "QQ 返回的更新时间无效",
         "qq_missing_mtime": "QQ 没有提供更新时间",
     }
@@ -145,7 +135,7 @@ def _failure_detail(run: dict) -> str | None:
         return details[failed_check]
     return {
         "missing_date": "没有可用于校验的有效更新时间",
-        "incomplete": "曲目数量或曲目标识未通过 30 首校验",
+        "incomplete": "没有有效的 QQ 曲目可展示",
         "network": "歌单请求失败",
         "interrupted": "抓取中断",
         "storage": "歌单状态写入失败",
@@ -153,24 +143,14 @@ def _failure_detail(run: dict) -> str | None:
 
 
 def _set_retry_interval(run: dict) -> None:
-    diagnostics = run.get("diagnostics") or {}
-    qq_time = (diagnostics.get("qq") or {}).get("updated_at")
-    qq_day = run.get("observed_day")
-    if type(qq_time) is int and qq_time > 0:
-        try:
-            qq_day = china_day(qq_time)
-        except (ValueError, OverflowError, OSError):
-            pass
     yesterday = china_day(run["automatic_at"] - 86400)
-    if qq_day == yesterday:
+    if run["reason"] == "source_date" and run.get("observed_day") == yesterday:
         stale_checks = run.get("stale_date_checks", 0) + 1
         run["stale_date_checks"] = stale_checks
         if stale_checks <= STALE_DATE_QUICK_RETRIES:
             run["retry_interval"] = STALE_DATE_INTERVAL
     else:
         run.pop("stale_date_checks", None)
-        if diagnostics.get("failed_check") in TRACK_MISMATCHES:
-            run["retry_interval"] = TRACK_MISMATCH_INTERVAL
 
 
 def _next_automatic_at(run: dict, snapshot: dict, limit: int, now: float) -> float | None:
@@ -312,16 +292,20 @@ class DailyPlaylist:
                 run["reason"] = "network"
                 return
             timestamp = payload.get("updated_at")
-            observed = china_day(timestamp) if type(timestamp) is int and timestamp > 0 else None
+            try:
+                observed = china_day(timestamp) if type(timestamp) is int and timestamp > 0 else None
+            except (ValueError, OverflowError, OSError):
+                observed = None
+                run.setdefault("diagnostics", {})["failed_check"] = "qq_invalid_mtime"
             rows = payload.get("tracks")
             run["observed_day"] = observed
-            if observed != day or china_day(self.clock()) != day:
-                run["reason"] = "source_date" if observed else "missing_date"
-            elif not isinstance(rows, list) or len(rows) != 30 or not all(
+            if not isinstance(rows, list) or not rows or not all(
                 isinstance(row, dict) and isinstance(row.get("id"), str)
                 and re.fullmatch(r"lx:tx:[A-Za-z0-9]+", row["id"]) for row in rows
-            ) or len({row["id"] for row in rows}) != 30:
+            ):
                 run["reason"] = "incomplete"
+            elif observed != day or china_day(self.clock()) != day:
+                run["reason"] = "source_date" if observed else "missing_date"
             else:
                 state["snapshot"] = {"day": day, "updated_at": timestamp,
                                      "cover": payload.get("cover") or "", "tracks": rows}

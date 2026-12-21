@@ -46,7 +46,7 @@ def test_schedule_persists_limit_preserves_snapshot_and_allows_manual_retry(tmp_
         assert (await restarted.refresh("all", config))["attempts"] == 1
         assert fetch.await_count == 2
         now += 1
-        fetch.return_value = {"updated_at": int(now), "tracks": rows("B", count=29)}
+        fetch.return_value = {"updated_at": int(now), "tracks": []}
         exhausted = await restarted.refresh("all", config)
         assert exhausted["source_day"] == qqdaily.china_day(original)
         assert exhausted["reason"] == "incomplete"
@@ -102,27 +102,22 @@ def test_attempt_log_continues_from_legacy_counter_and_omits_exception_details(t
     }
 
 
-def test_attempt_log_preserves_source_diagnostics_when_dates_do_not_match(tmp_path):
+def test_attempt_log_preserves_qq_reason_count_and_standard_retry(tmp_path):
     now = datetime(2026, 12, 19, tzinfo=qqdaily.SHANGHAI).timestamp()
     config = {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5}
-    diagnostics = {
-        "lx": {"updated_at": None, "track_count": 30},
-        "qq": {"updated_at": int(now), "track_count": 30},
-        "same_tracks": True,
-        "order_matches": False,
-        "failed_check": "different_order",
-    }
-    fetch = AsyncMock(return_value={"updated_at": None, "tracks": rows(), "diagnostics": diagnostics})
+    diagnostics = {"qq": {"updated_at": int(now), "track_count": 3,
+                          "valid_track_count": 0, "skipped_track_count": 3},
+                   "failed_check": "qq_no_valid_tracks"}
+    fetch = AsyncMock(return_value={"updated_at": int(now), "tracks": [], "diagnostics": diagnostics})
     service = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
 
     result = asyncio.run(service.refresh("all", config))
-    assert result["reason"] == "missing_date"
-    assert result["next_at"] == now + 45
+    assert result["reason"] == "incomplete"
+    assert result["next_at"] == now + 600
     log = json.loads((service.root / "attempts.jsonl").read_text())
-    assert log["reason"] == "missing_date"
     assert log["diagnostics"] == diagnostics
-    assert log["failure_detail"] == "洛雪与 QQ 的曲目相同，但顺序不同"
-    assert log["next_retry_at"] == "2026-12-19T00:00:45+08:00"
+    assert "缺少有效 ID" in log["failure_detail"]
+    assert log["next_retry_at"] == "2026-12-19T00:10:00+08:00"
 
 
 def test_quick_stale_date_retries_revert_to_standard_interval(tmp_path):
@@ -149,34 +144,13 @@ def test_quick_stale_date_retries_revert_to_standard_interval(tmp_path):
     assert now == original + 780
 
 
-def test_track_mismatch_retry_survives_restart_and_does_not_skip_validation(tmp_path):
-    now = datetime(2026, 12, 19, tzinfo=qqdaily.SHANGHAI).timestamp()
-    config = {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5}
-    fetch = AsyncMock(return_value={"updated_at": None, "tracks": rows(), "diagnostics": {
-        "qq": {"updated_at": int(now)}, "failed_check": "different_tracks",
-    }})
-    service = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
-
-    async def run():
-        nonlocal now
-        assert (await service.refresh("all", config))["reason"] == "missing_date"
-        assert service.snapshot("all", config) == {}
-        restarted = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
-        now += 44
-        assert (await restarted.refresh("all", config))["attempts"] == 1
-        now += 1
-        fetch.return_value = {"updated_at": int(now), "tracks": rows()}
-        assert (await restarted.refresh("all", config))["reason"] == "ready"
-
-    asyncio.run(run())
-    assert fetch.await_count == 2
-
-
 @pytest.mark.parametrize("sync_all", [False, True])
 def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatch, sync_all):
     now = datetime(2026, 12, 17, tzinfo=qqdaily.SHANGHAI).timestamp()
     config = {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5}
-    fetch = AsyncMock(return_value={"updated_at": int(now), "tracks": rows()})
+    tracks = rows(count=27)
+    tracks.insert(11, tracks[9])
+    fetch = AsyncMock(return_value={"updated_at": int(now), "tracks": tracks})
     service = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
     asyncio.run(service.refresh("user:alice", config))
     monkeypatch.setattr(proxy_app.app.state, "qq_daily_service", service, raising=False)
@@ -214,9 +188,9 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
         assert client.get(path, headers=headers).json()["data"]["list"][0]["name"] == qqdaily.NAME
         assert client.get(detail, headers=headers).json()["data"]["guid"] == guid
         result = client.get(url, headers=headers).json()["data"]
-        assert result["total"] == 30
+        assert result["total"] == 28
         assert [track["title"].removeprefix("☁️ ") for track in result["list"]] == [
-            row["title"] for row in rows()[10:20]]
+            row["title"] for row in tracks[10:20]]
     assert client.get(path).json()["data"]["list"] == []
     assert client.get(detail).json()["code"] != 0
     assert client.get(url).json()["code"] != 0

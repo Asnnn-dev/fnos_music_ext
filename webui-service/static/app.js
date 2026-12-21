@@ -1938,7 +1938,7 @@ function qqDailyStatusMessage(status) {
   if (status.busy) return "正在向 QQ 音乐读取歌单…";
   const messages = {
     ready: "已更新", waiting: "等待首次拉取", source_date: "QQ 曲目还未更新到当天",
-    missing_date: "QQ 未返回更新时间", incomplete: "QQ 曲目不满 30 首或含无效条目",
+    missing_date: "QQ 未返回有效的更新时间", incomplete: "QQ 歌单没有有效曲目",
     network: "QQ 音源请求失败", interrupted: "上一轮请求中断",
   };
   const parts = [status.failure_detail || messages[status.reason] || "等待拉取"];

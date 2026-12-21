@@ -2781,70 +2781,71 @@ def test_search_accepts_lxserver_v2_paged_payload():
         assert items[0]["id"] == "lx:kw:228908"
 
 
-def test_qq_daily_retains_provider_date_and_paginates(monkeypatch):
+def test_qq_daily_uses_qq_batch_preserves_duplicates_and_maps_songmid(
+    monkeypatch, fake_lx, test_app_client, fresh_url_cache,
+):
     from unittest.mock import AsyncMock
 
-    stamp = 1797437102
-    tracks = [{"songmid": f"QQ{i}", "name": f"Song {i}", "singer": "Artist"}
-              for i in range(30)]
-    fetch = AsyncMock(side_effect=[
-        {"list": tracks[:20], "total": 30, "info": {"mtime": stamp}},
-        {"list": tracks[20:], "total": 30, "info": {"mtime": stamp}},
-    ])
-    monkeypatch.setattr(lxapp.LXSERVER, "get_song_list_detail", fetch, raising=False)
-    monkeypatch.setattr(lxapp.LXSERVER, "cache_song_info", lambda *_args: None, raising=False)
-    monkeypatch.setattr(lxapp, "_cache_put", lambda *_args: None)
-    qq = AsyncMock(side_effect=httpx.ReadTimeout("QQ unavailable"))
-    monkeypatch.setattr(lxapp, "_qq_daily_source_batch", qq)
+    song = {"mid": "QQA", "id": 111, "name": "歌名", "interval": 190,
+            "singer": [{"name": "歌手甲", "mid": "SingerA"}, {"name": "歌手乙", "mid": "SingerB"}],
+            "album": {"mid": "AlbumA", "name": "专辑"},
+            "file": {"media_mid": "MediaA", "size_flac": 123456}}
+    songs = [song, {"id": 123, "name": "没有 MID"}, {**song, "mid": "QQB"}, song]
+    direct = AsyncMock(return_value={"code": 0, "req_1": {"code": 0, "data": {
+        "total_song_num": 30,
+        "songlist": songs,
+        "dirinfo": {"mtime": 1797437102, "picurl": "https://y.gtimg.cn/example.jpg"},
+    }}})
+    lx = AsyncMock()
+    monkeypatch.setattr(lxapp, "_qq_daily_source_batch", direct)
+    monkeypatch.setattr(lxapp.LXSERVER, "get_song_list_detail", lx, raising=False)
+
     result = asyncio.run(lxapp.qq_daily_tracks("123"))
-    assert result["updated_at"] == stamp
-    assert result["diagnostics"]["lx"]["track_count"] == 30
-    assert result["diagnostics"]["qq"]["status"] == "request_failed"
-    assert result["diagnostics"]["order_matches"] is None
-    assert not result["fetch_error"]
-    qq.assert_awaited_once_with("123")
-    assert [track["id"] for track in result["tracks"]] == [f"lx:tx:QQ{i}" for i in range(30)]
-    fetch.assert_awaited_with("tx", "123", page=2)
-
-
-def test_qq_daily_retrieves_omitted_date_only_for_identical_source_order(monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    mids = [f"QQ{i}" for i in range(30)]
-    raw = [{"songmid": mid, "name": mid, "singer": "Artist"} for mid in mids]
-    fetch = AsyncMock(return_value={"list": raw, "total": 30, "info": {}})
-    monkeypatch.setattr(lxapp.LXSERVER, "get_song_list_detail", fetch, raising=False)
-    monkeypatch.setattr(lxapp.LXSERVER, "cache_song_info", lambda *_args: None, raising=False)
-    monkeypatch.setattr(lxapp, "_cache_put", lambda *_args: None)
-    post = AsyncMock()
-    monkeypatch.setattr(lxapp, "get_http", lambda *_args: SimpleNamespace(post=post))
-
-    def reply(sequence, stamp=1797437102):
-        return httpx.Response(200, request=httpx.Request("POST", "https://u.y.qq.com"), json={
-            "code": 0, "req_1": {"code": 0, "data": {
-                "total_song_num": 30, "songlist": [{"mid": mid} for mid in sequence],
-                "dirinfo": {"mtime": stamp, "picurl": "https://y.gtimg.cn/example.jpg"},
-            }},
-        })
-
-    post.return_value = reply(mids)
-    result = asyncio.run(lxapp.qq_daily_tracks("123"))
+    assert [it["id"] for it in result["tracks"]] == ["lx:tx:QQA", "lx:tx:QQB", "lx:tx:QQA"]
     assert result["updated_at"] == 1797437102
-    assert result["diagnostics"]["order_matches"] is True
-    assert result["diagnostics"]["date_source"] == "qq"
-    post.return_value = reply(reversed(mids))
+    assert result["cover"] == "https://y.gtimg.cn/example.jpg"
+    assert result["diagnostics"]["failed_check"] is None
+    assert result["diagnostics"]["qq"] == {
+        "status": "ok", "updated_at": 1797437102, "updated_at_type": "int",
+        "track_count": 4, "valid_track_count": 3, "skipped_track_count": 1, "reported_total": 30,
+    }
+    track = result["tracks"][0]
+    assert (track["title"], track["artist"], track["album"], track["duration_s"]) == (
+        "歌名", "歌手甲、歌手乙", "专辑", 190)
+    song_info = fake_lx.get_cached_song_info(track["id"])
+    assert (song_info["songmid"], song_info["source"], song_info["strMediaMid"]) == ("QQA", "tx", "MediaA")
+    lx.assert_not_awaited()
+    fake_lx.sources[0]["supportedSources"] = ["tx"]
+    monkeypatch.setattr(lxapp.app.state, "client", mock_client(_flac_probe_handler))
+    playback = test_app_client.get("/api/v1/track/url", params={"id": track["id"], "quality": "lossless"})
+    assert playback.status_code == 200
+    assert any(mid == "QQA" for mid, _ in fake_lx.url_calls)
+
+
+@pytest.mark.parametrize("songs,stamp,expected", [
+    ([], 1797437102, "qq_empty"),
+    ([{"id": 123}], 1797437102, "qq_no_valid_tracks"),
+    ([{"mid": "QQA"}], None, "qq_missing_mtime"),
+    ([{"mid": "QQA"}], "1797437102", "qq_invalid_mtime"),
+    (None, 1797437102, "qq_invalid_response"),
+])
+def test_qq_daily_reports_rejected_responses(monkeypatch, songs, stamp, expected):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(lxapp, "_qq_daily_source_batch",
+                        AsyncMock(return_value={"code": 0, "req_1": {"code": 0, "data": {
+                            "songlist": songs, "dirinfo": {"mtime": stamp},
+                        }}}))
     result = asyncio.run(lxapp.qq_daily_tracks("123"))
-    assert result["updated_at"] is None
-    assert result["diagnostics"]["qq"]["updated_at"] == 1797437102
-    assert result["diagnostics"]["same_tracks"] is True
-    assert result["diagnostics"]["order_matches"] is False
-    assert result["diagnostics"]["failed_check"] == "different_order"
-    post.return_value = reply(mids[:-1])
+    assert result["diagnostics"]["failed_check"] == expected
+
+
+def test_qq_daily_request_failure_is_logged_without_upstream_text(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(lxapp, "_qq_daily_source_batch",
+                        AsyncMock(side_effect=httpx.ReadTimeout("private URL")))
     result = asyncio.run(lxapp.qq_daily_tracks("123"))
-    assert result["diagnostics"]["qq"]["track_count"] == 29
-    assert result["diagnostics"]["failed_check"] == "qq_track_count"
-    post.return_value = reply(mids, stamp=None)
-    result = asyncio.run(lxapp.qq_daily_tracks("123"))
-    assert result["diagnostics"]["order_matches"] is True
-    assert result["diagnostics"]["failed_check"] == "qq_missing_mtime"
+    assert result["fetch_error"]
+    assert result["diagnostics"]["failed_check"] == "qq_request_failed"
+    assert result["diagnostics"]["qq"]["error"] == "ReadTimeout"
