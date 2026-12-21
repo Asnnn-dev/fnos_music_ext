@@ -17,6 +17,8 @@ from zoneinfo import ZoneInfo
 
 GUID = "online:playlist:qq-daily"
 FAKE_GUID = hashlib.md5(f"fnmusic-ext::{GUID}".encode()).hexdigest()
+# Preserve the client's track_<32 hex> format and make the cover ID resolvable after restart.
+COVER_ID_PREFIX = FAKE_GUID[:8]
 NAME = "每日30首"
 MAX_PLAYLISTS = 50
 LIST_SCOPE = "list"
@@ -51,6 +53,20 @@ def playlist_scope(guid: str) -> str:
         if is_playlist_scope(scope):
             return scope
     return ""
+
+
+def cover_playlist_key(guid: str) -> str:
+    return hashlib.md5(f"fnmusic-ext::{guid}".encode()).hexdigest()[:16]
+
+
+def daily_cover_id(guid: str, updated_at: int) -> str:
+    day = china_day(updated_at).replace("-", "")
+    return f"track_{COVER_ID_PREFIX}{cover_playlist_key(guid)}{day}"
+
+
+def daily_cover_playlist_key(value: str) -> str:
+    match = re.fullmatch(rf"(?:track_)?{COVER_ID_PREFIX}([0-9a-f]{{16}})[0-9]{{8}}", value)
+    return match[1] if match else ""
 
 
 def valid_request(body) -> bool:

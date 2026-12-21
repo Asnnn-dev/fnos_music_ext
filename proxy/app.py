@@ -7002,6 +7002,8 @@ def _qq_daily_card(snapshot: dict, raw_guid: str = "", *, guid: str = qqdaily.GU
         "guid": guid, "name": snapshot.get("name") or qqdaily.NAME,
         "trackCount": len(snapshot["tracks"]), "createdAt": timestamp, "updatedAt": timestamp,
     })
+    if timestamp:
+        card["coverId"] = qqdaily.daily_cover_id(guid, timestamp)
     return _align_playlist_card_guid(card, raw_guid)
 
 
@@ -13808,6 +13810,12 @@ async def static_cover(request: Request, subpath: str = ""):
         cand = re.sub(r"_w\d+$", "", cand)
         if cand:
             guid = resolve_real_guid(cand)
+    cover_key = qqdaily.daily_cover_playlist_key(guid)
+    if cover_key:
+        guid = next((candidate for candidate in map(qqdaily.playlist_guid, _qq_playlist_configs())
+                     if qqdaily.cover_playlist_key(candidate) == cover_key), "")
+        if not guid:
+            return Response(status_code=404, headers={"Cache-Control": "private, no-store"})
     if qqdaily.playlist_scope(guid):
         is_authed, _, auth_resp = await _probe_upstream_auth(request, get_upstream_client(request.app))
         snapshot = _qq_playlist_snapshot(guid) if is_authed else {}

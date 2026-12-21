@@ -188,8 +188,27 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
     guid = qqdaily.FAKE_GUID
     detail = f"/music/api/v1/playlist/detail?guid={guid}"
     url = f"/music/api/v1/track/playlist-detail/list?playlistGUID={guid}&page=2&size=10"
+    cover_path = "/music/api/v1/static/cover"
+    first_cover = client.get(detail, headers=alice).json()["data"]["coverId"]
+    assert first_cover.endswith("20261217")
+    now += 86400
+    fetch.return_value = {"updated_at": int(now), "tracks": tracks, "cover": "https://y.qq.com/1218.jpg"}
+    asyncio.run(service.refresh(qqdaily.GLOBAL_SCOPE, config))
+    new_card = client.get(detail, headers=alice).json()["data"]
+    new_cover = new_card["coverId"]
+    assert new_card["guid"] == guid and new_cover != first_cover and new_cover.endswith("20261218")
+
+    cover_response = AsyncMock(side_effect=lambda *args: proxy_app.Response(content=args[-1]))
+    monkeypatch.setattr(proxy_app, "_playlist_cover_response", cover_response)
+    for cover_url in (f"{cover_path}?coverId={new_cover}", f"{cover_path}/{new_cover}_w120.jpg",
+                      f"{cover_path}?coverId={first_cover}", f"{cover_path}?coverId=track_{guid}"):
+        response = client.get(cover_url, headers=alice)
+        assert response.text == "https://y.qq.com/1218.jpg"
+        assert response.headers["Cache-Control"] == "private, no-store"
+    assert client.get(cover_path, params={"coverId": new_cover}).status_code == 404
     for headers in (alice, bob):
-        assert client.get(path, headers=headers).json()["data"]["list"][0]["name"] == qqdaily.NAME
+        list_card = client.get(path, headers=headers).json()["data"]["list"][0]
+        assert list_card["name"] == qqdaily.NAME and list_card["coverId"] == new_cover
         assert client.get(detail, headers=headers).json()["data"]["guid"] == guid
         result = client.get(url, headers=headers).json()["data"]
         assert result["total"] == 28
@@ -218,12 +237,24 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
     assert any(card["guid"] == real_guid and card["trackCount"] == 0
                for card in client.get(path, headers=alice).json()["data"]["list"])
 
-    fetch.return_value = {"name": "来源歌单名", "tracks": rows("B", 45)}
+    fetch.return_value = {"name": "来源歌单名", "tracks": rows("B", 45), "cover": "https://y.qq.com/ordinary.jpg"}
     asyncio.run(service.refresh(scope, added, manual=True))
     assert [card["name"] for card in client.get(path, headers=alice).json()["data"]["list"]] == [
         qqdaily.NAME, "周末听歌",
     ]
-    assert client.get(added_detail, headers=bob).json()["data"]["trackCount"] == 45
+    added_card = client.get(added_detail, headers=bob).json()["data"]
+    assert added_card["trackCount"] == 45
+    assert added_card["coverId"].endswith("20261218") and added_card["coverId"] != new_cover
+    assert client.get(cover_path, headers=bob, params={"coverId": added_card["coverId"]}).text == (
+        "https://y.qq.com/ordinary.jpg")
+    now += 86400
+    fetch.return_value = {"name": "来源歌单名", "tracks": rows("B", 45), "cover": "https://y.qq.com/ordinary-next.jpg"}
+    asyncio.run(service.refresh(scope, added, manual=True))
+    next_card = client.get(added_detail, headers=bob).json()["data"]
+    assert next_card["guid"] == added_card["guid"] and next_card["coverId"].endswith("20261219")
+    assert client.get(detail, headers=bob).json()["data"]["coverId"] == new_cover
+    assert client.get(cover_path, headers=bob, params={"coverId": next_card["coverId"]}).text == (
+        "https://y.qq.com/ordinary-next.jpg")
     assert client.get(added_tracks, headers=bob).json()["data"]["total"] == 45
     configs[scope]["enabled"] = False
     monkeypatch.setitem(proxy_app.CONF, "qq_daily_by_scope", json.dumps(configs))
