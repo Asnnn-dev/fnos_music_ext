@@ -147,7 +147,7 @@ def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -
         if patch and record is None:
             result[scope] = None
             continue
-        optional = {"enabled", "name"} if is_playlist_scope(scope) else set()
+        optional = {"enabled", "name", "require_current_day"} if is_playlist_scope(scope) else set()
         if not isinstance(record, dict) or set(record) - optional != {"link", "attempts"}:
             raise ValueError("QQ 日推账号配置无效")
         link, attempts = record["link"], record["attempts"]
@@ -163,10 +163,11 @@ def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -
         if type(attempts) is not int or not 1 <= attempts <= 144:
             raise ValueError("QQ 日推尝试次数须为 1 到 144 的整数")
         result[scope] = {"link": normalized, "attempts": attempts}
-        if "enabled" in record:
-            if type(record["enabled"]) is not bool:
-                raise ValueError("QQ 歌单开关设置无效")
-            result[scope]["enabled"] = record["enabled"]
+        for option in ("enabled", "require_current_day"):
+            if option in record:
+                if type(record[option]) is not bool:
+                    raise ValueError("QQ 歌单开关设置无效")
+                result[scope][option] = record[option]
         if "name" in record:
             name = record["name"]
             if (not isinstance(name, str) or len(name) > 80
@@ -175,6 +176,10 @@ def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -
             if name.strip():
                 result[scope]["name"] = name.strip()
     return result
+
+
+def requires_current_day(scope: str, config: dict) -> bool:
+    return scope == GLOBAL_SCOPE or config.get("require_current_day", False)
 
 
 def china_day(timestamp: float) -> str:
@@ -342,7 +347,7 @@ class DailyPlaylist:
 
             try:
                 await self._fetch_snapshot(scope, config, state, run)
-                if not manual and scope == GLOBAL_SCOPE and run["reason"] != "ready":
+                if not manual and requires_current_day(scope, config) and run["reason"] != "ready":
                     _set_retry_interval(run)
                 try:
                     _atomic_write(path, state)
@@ -381,7 +386,7 @@ class DailyPlaylist:
                 and re.fullmatch(r"lx:tx:[A-Za-z0-9]+", row["id"]) for row in rows
             ):
                 run["reason"] = "incomplete"
-            elif is_daily and (observed != day or china_day(self.clock()) != day):
+            elif requires_current_day(scope, config) and (observed != day or china_day(self.clock()) != day):
                 run["reason"] = "source_date" if observed else "missing_date"
             else:
                 state["snapshot"] = {

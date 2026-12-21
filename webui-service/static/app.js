@@ -2085,8 +2085,8 @@ function openQqPlaylist(scope) {
   showQqPlaylistDelete(false);
   $("#qq-daily-link").value = record?.link || "";
   $("#qq-daily-attempts").value = record?.attempts ?? 5;
-  $("#qq-playlist-schedule").textContent = scope === "all"
-    ? "北京时间 00:00 开始检查。QQ 仍是昨天时，前 3 次间隔 1 分钟，其余间隔 10 分钟。"
+  $("#qq-playlist-schedule").textContent = scope === "all" || record?.require_current_day
+    ? "北京时间 00:00 开始检查。QQ 返回当天的歌单才更新。QQ 仍是昨天时，前 3 次间隔 1 分钟，其余间隔 10 分钟。"
     : "北京时间每天检查一次。失败后每隔 10 分钟重试，直到达到尝试次数。";
   $("#qq-daily-status").textContent = status ? qqDailyStatusMessage(status, qqPlaylistEnabled(scope)) : "";
   $("#qq-playlist-dialog").showModal();
@@ -2193,6 +2193,7 @@ async function saveQqPlaylist(refresh) {
     "playlist:" + Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
   const old = qqPlaylistRecords[scope];
   if (old?.enabled !== undefined) record.enabled = old.enabled;
+  if (old?.require_current_day !== undefined) record.require_current_day = old.require_current_day;
   const name = $("#qq-playlist-name").value.trim();
   if (scope !== "all" && name) record.name = name;
   setQqPlaylistDialogBusy(true);

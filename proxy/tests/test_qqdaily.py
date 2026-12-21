@@ -266,6 +266,32 @@ def test_added_qq_playlist_has_independent_refresh_and_accepts_unchanged_source(
 
 
 
+def test_regular_qq_playlist_can_require_todays_source_without_limiting_tracks(tmp_path):
+    now = datetime(2026, 12, 21, tzinfo=qqdaily.SHANGHAI).timestamp()
+    scope = "playlist:" + "d" * 32
+    config = {"link": "https://y.qq.com/n/ryqq/playlist/789", "attempts": 5, "require_current_day": True}
+    saved = qqdaily.parse_configs(json.dumps({scope: config}))[scope]
+    daily = AsyncMock()
+    ordinary = AsyncMock()
+    service = qqdaily.DailyPlaylist(tmp_path, daily, lambda: now, fetch_playlist=ordinary)
+
+    async def run():
+        nonlocal now
+        ordinary.return_value = {"updated_at": int(now - 86400), "tracks": rows("QQ", 50)}
+        for attempt, interval in enumerate((60, 60, 60, 600), 1):
+            state = await service.refresh(scope, saved)
+            assert state["reason"] == "source_date"
+            assert state["attempts"] == attempt and state["next_at"] == now + interval
+            now += interval
+        ordinary.return_value = {"name": "新歌推荐", "updated_at": int(now), "tracks": rows("QQ", 50)}
+        state = await service.refresh(scope, saved)
+        assert state["reason"] == "ready"
+        assert state["track_count"] == 50 and state["next_at"] is None
+        daily.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_qq_playlist_switches_are_independent_and_keep_saved_settings(monkeypatch):
     daily = {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5}
     ordinary = {"link": "https://y.qq.com/n/ryqq/playlist/456", "attempts": 7}
