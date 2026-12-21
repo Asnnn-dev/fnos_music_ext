@@ -108,6 +108,23 @@ def test_qq_daily_short_link_save_only_accepts_qq_playlist_redirect(env_file, sv
         assert env_file.read_bytes() == before
 
 
+def test_qq_playlist_short_link_keeps_owner_hint(env_file, svctl):
+    key = webui.qqdaily.CONFIG_KEY
+    scope = "playlist:" + "c" * 32
+    short = "https://c6.y.qq.com/base/fcgi-bin/u?__=Example"
+    location = "https://i.y.qq.com/n2/m/share/details/taoge.html?hosteuin=Example%2A%2A&id=123&ADTAG=share"
+    _mock_http(lambda request: httpx.Response(302, headers={"Location": location}))
+    with authed_client() as client:
+        response = client.put("/api/config", json={"values": {
+            key: json.dumps({scope: {"link": short, "attempts": 5, "name": "新歌推荐"}}),
+        }})
+    assert response.status_code == 200, response.text
+    stored = json.loads(webui.read_env()[key])[scope]
+    assert webui.qqdaily.playlist_id(stored["link"]) == "123"
+    assert webui.qqdaily.playlist_share_owner(stored["link"]) == "Example**"
+    assert "ADTAG" not in stored["link"]
+
+
 def test_qq_daily_mobile_playlist_id_rejects_ambiguous_query():
     base = "https://i.y.qq.com/n2/m/share/details/taoge.html"
     assert webui.qqdaily.playlist_id(base + "?id=123&id=456") == ""

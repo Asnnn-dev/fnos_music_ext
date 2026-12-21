@@ -6892,13 +6892,24 @@ async def _start_playback_cache_manual_clear() -> tuple[int, dict]:
     return 202, {"ok": True, "job": dict(job)}
 
 
-async def _fetch_qq_daily(playlist_id: str) -> dict:
+async def _fetch_qq_share(identifier: str, owner: str, *, daily: bool) -> dict:
+    response = await get_lx_client(app).post(
+        f"/api/v1/qq-share/{identifier}", json={"owner": owner, "daily": daily}, timeout=18.0)
+    response.raise_for_status()
+    return response.json()
+
+
+async def _fetch_qq_daily(playlist_id: str, *, owner: str = "") -> dict:
+    if owner:
+        return await _fetch_qq_share(playlist_id, owner, daily=True)
     response = await get_lx_client(app).get(f"/api/v1/qq-daily/{playlist_id}", timeout=15.0)
     response.raise_for_status()
     return response.json()
 
 
-async def _fetch_qq_playlist(identifier: str) -> dict:
+async def _fetch_qq_playlist(identifier: str, *, owner: str = "") -> dict:
+    if owner:
+        return await _fetch_qq_share(identifier, owner, daily=False)
     client = get_lx_client(app)
     path = f"/api/v1/public-playlists/{identifier}"
     params = {"source": "tx"}

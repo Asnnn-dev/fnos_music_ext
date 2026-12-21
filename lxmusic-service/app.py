@@ -2538,7 +2538,7 @@ def _public_source(source: str) -> str:
     return src
 
 
-async def _qq_daily_source_batch(playlist_id: str) -> dict:
+async def _qq_daily_source_batch(playlist_id: str, *, owner: str = "", offset: int = 0, size: int = 30) -> dict:
     response = await get_http(app).post(
         "https://u.y.qq.com/cgi-bin/musicu.fcg",
         headers={"Origin": "https://y.qq.com", "Referer": "https://y.qq.com/"},
@@ -2548,7 +2548,7 @@ async def _qq_daily_source_batch(playlist_id: str) -> dict:
                 "module": "music.srfDissInfo.aiDissInfo",
                 "method": "uniform_get_Dissinfo",
                 "param": {"disstid": int(playlist_id), "userinfo": 1, "tag": 1, "orderlist": 1,
-                          "song_begin": 0, "song_num": 30, "onlysonglist": 0, "enc_host_uin": ""},
+                          "song_begin": offset, "song_num": size, "onlysonglist": 0, "enc_host_uin": owner},
             },
         },
         timeout=6.0, follow_redirects=False,
@@ -2600,6 +2600,22 @@ def _qq_daily_song_info(row: dict, mid: str) -> dict:
     }
 
 
+def _map_qq_playlist_songs(songs: list) -> list:
+    tracks = []
+    for row in songs:
+        mid = row.get("mid") if isinstance(row, dict) else None
+        if not isinstance(mid, str) or not re.fullmatch(r"[A-Za-z0-9]+", mid):
+            continue
+        song_info = _qq_daily_song_info(row, mid)
+        item = map_lxserver_song(song_info)
+        if not LXSERVER.get_cached_song_info(item["id"]):
+            LXSERVER.cache_song_info(item["id"], song_info)
+        _cache_put(item)
+        tracks.append(item)
+
+    return tracks
+
+
 @app.get("/api/v1/qq-daily/{playlist_id}")
 async def qq_daily_tracks(playlist_id: str):
     if not re.fullmatch(r"[0-9]{1,20}", playlist_id):
@@ -2637,17 +2653,7 @@ async def qq_daily_tracks(playlist_id: str):
         result["fetch_error"] = True
         return result
 
-    tracks = result["tracks"]
-    for row in songs:
-        mid = row.get("mid") if isinstance(row, dict) else None
-        if not isinstance(mid, str) or not re.fullmatch(r"[A-Za-z0-9]+", mid):
-            continue
-        song_info = _qq_daily_song_info(row, mid)
-        item = map_lxserver_song(song_info)
-        if not LXSERVER.get_cached_song_info(item["id"]):
-            LXSERVER.cache_song_info(item["id"], song_info)
-        _cache_put(item)
-        tracks.append(item)
+    tracks = result["tracks"] = _map_qq_playlist_songs(songs)
 
     qq.update(track_count=len(songs), valid_track_count=len(tracks),
               skipped_track_count=len(songs) - len(tracks))
@@ -2656,6 +2662,54 @@ async def qq_daily_tracks(playlist_id: str):
     elif type(stamp) is not int or stamp <= 0:
         diagnostics["failed_check"] = "qq_invalid_mtime" if stamp else "qq_missing_mtime"
     return result
+
+
+class QqShareBody(BaseModel):
+    owner: str = Field(pattern=r"^[A-Za-z0-9_.*~+/=-]{1,256}$")
+    daily: bool = False
+
+
+@app.post("/api/v1/qq-share/{playlist_id}")
+async def qq_shared_tracks(playlist_id: str, body: QqShareBody):
+    if not re.fullmatch(r"[0-9]{1,20}", playlist_id):
+        raise HTTPException(400, "invalid QQ playlist ID")
+    limit = 30 if body.daily else 1000
+    songs = []
+    info = {}
+    expected = None
+    seen_pages = set()
+    try:
+        async with asyncio.timeout(16.0):
+            while len(songs) < limit:
+                payload = await _qq_daily_source_batch(
+                    playlist_id, owner=body.owner, offset=len(songs), size=min(100, limit - len(songs)))
+                reply = payload.get("req_1") or {}
+                if payload.get("code") != 0 or reply.get("code") != 0:
+                    return {"fetch_error": True, "diagnostics": {"failed_check": "qq_api_error"}}
+                data = reply.get("data") or {}
+                page = data.get("songlist")
+                if not isinstance(page, list):
+                    return {"fetch_error": True, "diagnostics": {"failed_check": "qq_invalid_response"}}
+                if not songs:
+                    info = data["dirinfo"] if isinstance(data.get("dirinfo"), dict) else {}
+                    total = data.get("total_song_num")
+                    if type(total) is int and total > 0:
+                        expected = min(total, limit)
+                if not page:
+                    break
+                page_key = tuple(row.get("mid") if isinstance(row, dict) else None for row in page)
+                if page_key in seen_pages:
+                    return {"fetch_error": True, "diagnostics": {"failed_check": "qq_invalid_response"}}
+                seen_pages.add(page_key)
+                songs.extend(page)
+                if data.get("hasmore") in (0, False) or (expected is not None and len(songs) >= expected):
+                    break
+    except (httpx.HTTPError, TimeoutError, ValueError, TypeError, AttributeError):
+        return {"fetch_error": True, "diagnostics": {"failed_check": "qq_request_failed"}}
+    if expected is not None and len(songs) < expected:
+        return {"fetch_error": True, "diagnostics": {"failed_check": "qq_invalid_response"}}
+    return {"name": info.get("title"), "cover": info.get("picurl") or info.get("picurl2"),
+            "updated_at": info.get("mtime"), "tracks": _map_qq_playlist_songs(songs[:expected or limit])}
 
 
 @app.get("/api/v1/public-playlists/capabilities")

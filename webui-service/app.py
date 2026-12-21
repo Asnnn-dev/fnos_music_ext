@@ -330,7 +330,7 @@ def write_env(updates: dict[str, str]) -> list[str]:
                     mapping.pop(scope, None)
                 else:
                     mapping[scope] = record
-            shared = [qqdaily.playlist_id(record["link"]) for scope, record in mapping.items()
+            shared = [record["link"] for scope, record in mapping.items()
                       if qqdaily.is_shared_scope(scope)]
             if len(shared) > qqdaily.MAX_PLAYLISTS:
                 raise ValueError(f"最多可配置 {qqdaily.MAX_PLAYLISTS} 个 QQ 音乐歌单")
@@ -2325,9 +2325,9 @@ async def _resolve_qq_daily_links(raw: str, client: httpx.AsyncClient) -> str:
                         if not location:
                             break
                         location = urllib.parse.urljoin(target, location)
-                        identifier = qqdaily.playlist_id(location)
-                        if identifier:
-                            resolved[short] = qqdaily.canonical_playlist_link(identifier)
+                        normalized = qqdaily.normalize_playlist_link(location)
+                        if normalized:
+                            resolved[short] = normalized
                             break
                         target = qqdaily.short_playlist_link(location)
                     if short not in resolved:

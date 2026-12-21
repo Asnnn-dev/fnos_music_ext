@@ -1974,9 +1974,8 @@ function renderQqPlaylists() {
     details.textContent = `显示「${name}」`;
     const note = document.createElement("span");
     note.className = "sub";
-    note.textContent = !enabled
-      ? "已关闭 · 暂停自动刷新"
-      : record ? (status ? qqDailyStatusMessage(status) : "等待读取状态") : "未配置分享链接";
+    note.textContent = !record ? "未配置分享链接" : !enabled
+      ? "已关闭 · 暂停自动刷新" : status ? qqDailyStatusMessage(status) : "等待读取状态";
     details.appendChild(note);
     row.appendChild(details);
     const actions = document.createElement("div");
@@ -2034,7 +2033,7 @@ function openQqPlaylist(scope) {
     scope === "all" ? "每日30首设置" : (record?.name || status?.name || "QQ 音乐歌单") + "设置";
   $("#qq-playlist-name-field").hidden = scope === "all";
   $("#qq-playlist-name").value = record?.name || "";
-  $("#qq-playlist-delete").hidden = !scope || scope === "all";
+  $("#qq-playlist-delete").hidden = !record?.link;
   showQqPlaylistDelete(false);
   $("#qq-daily-link").value = record?.link || "";
   $("#qq-daily-attempts").value = record?.attempts ?? 5;
@@ -2107,11 +2106,13 @@ function setQqPlaylistDialogBusy(busy) {
 
 async function deleteQqPlaylist() {
   const scope = qqPlaylistScope;
-  if (!scope.startsWith("playlist:") || !qqPlaylistRecords[scope] || qqPlaylistBusy || $("#save-btn").disabled) return;
+  if (!qqPlaylistRecords[scope]?.link || qqPlaylistBusy || $("#save-btn").disabled) return;
   setQqPlaylistDialogBusy(true);
   qqPlaylistStatusSeq++;
   try {
-    await persistQqPlaylistSettings({[QQ_DAILY_CONFIG_KEY]: JSON.stringify({[scope]: null})});
+    const values = {[QQ_DAILY_CONFIG_KEY]: JSON.stringify({[scope]: null})};
+    if (scope === "all") values[QQ_DAILY_ENABLED_KEY] = false;
+    await persistQqPlaylistSettings(values);
     delete qqPlaylistStatuses[scope];
     readQqPlaylistConfig();
     if (qqPlaylistRecords[scope]) throw new Error("未确认歌单已删除，请重试。");
@@ -2152,7 +2153,7 @@ async function saveQqPlaylist(refresh) {
       if (old?.link !== record.link) delete qqPlaylistStatuses[scope];
       readQqPlaylistConfig();
       qqPlaylistScope = scope;
-      $("#qq-playlist-delete").hidden = scope === "all";
+      $("#qq-playlist-delete").hidden = !qqPlaylistRecords[scope]?.link;
       $("#qq-playlist-title").textContent = scope === "all" ? "每日30首设置" :
         (qqPlaylistRecords[scope]?.name || qqPlaylistStatuses[scope]?.name || "QQ 音乐歌单") + "设置";
       $("#qq-daily-link").value = qqPlaylistRecords[scope]?.link || link;

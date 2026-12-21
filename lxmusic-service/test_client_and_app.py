@@ -2822,6 +2822,31 @@ def test_qq_daily_uses_qq_batch_preserves_duplicates_and_maps_songmid(
     assert any(mid == "QQA" for mid, _ in fake_lx.url_calls)
 
 
+def test_qq_shared_playlist_passes_owner_and_reads_all_reported_pages(
+    monkeypatch, fake_lx, test_app_client, fresh_url_cache,
+):
+    from unittest.mock import AsyncMock, call
+
+    def payload(song, has_more):
+        return {"code": 0, "req_1": {"code": 0, "data": {
+            "total_song_num": 2,
+            "hasmore": has_more,
+            "songlist": [{"mid": song, "name": song}],
+            "dirinfo": {"title": "新歌推荐", "mtime": 1797835204},
+        }}}
+
+    source = AsyncMock(side_effect=[payload("QQA", 1), payload("QQB", 0)])
+    monkeypatch.setattr(lxapp, "_qq_daily_source_batch", source)
+    response = test_app_client.post("/api/v1/qq-share/123", json={"owner": "Example**"})
+    assert response.status_code == 200
+    assert response.json()["name"] == "新歌推荐"
+    assert [row["id"] for row in response.json()["tracks"]] == ["lx:tx:QQA", "lx:tx:QQB"]
+    assert source.await_args_list == [
+        call("123", owner="Example**", offset=0, size=100),
+        call("123", owner="Example**", offset=1, size=100),
+    ]
+
+
 @pytest.mark.parametrize("songs,stamp,expected", [
     ([], 1797437102, "qq_empty"),
     ([{"id": 123}], 1797437102, "qq_no_valid_tracks"),

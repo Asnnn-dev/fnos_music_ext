@@ -11,7 +11,7 @@ import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 from weakref import WeakValueDictionary
 from zoneinfo import ZoneInfo
 
@@ -110,6 +110,29 @@ def canonical_playlist_link(identifier: str) -> str:
     return f"https://y.qq.com/n/ryqq/playlist/{identifier}"
 
 
+def playlist_share_owner(link: str) -> str:
+    parts = _qq_https_url(link)
+    if parts is None or parts.netloc != "i.y.qq.com" or parts.path != "/n2/m/share/details/taoge.html":
+        return ""
+    owners = parse_qs(parts.query, keep_blank_values=True).get("hosteuin", [])
+    if not owners:
+        return ""
+    if len(owners) != 1 or not re.fullmatch(r"[A-Za-z0-9_.*~+/=-]{1,256}", owners[0]):
+        raise ValueError("QQ 歌单分享链接的归属字段无效")
+    return owners[0]
+
+
+def normalize_playlist_link(link: str) -> str:
+    identifier = playlist_id(link)
+    if not identifier:
+        return ""
+    owner = playlist_share_owner(link)
+    if owner:
+        query = urlencode({"id": identifier, "hosteuin": owner})
+        return f"https://i.y.qq.com/n2/m/share/details/taoge.html?{query}"
+    return canonical_playlist_link(identifier)
+
+
 def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -> dict:
     try:
         data = json.loads(raw or "{}")
@@ -132,8 +155,7 @@ def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -
             urls = re.findall(r"""https://[^\s<>"'，。；！？（）()【】]+""", link)
             if len(urls) == 1:
                 link = urls[0]
-        identifier = playlist_id(link)
-        normalized = canonical_playlist_link(identifier) if identifier else ""
+        normalized = normalize_playlist_link(link)
         if not normalized and allow_short:
             normalized = short_playlist_link(link)
         if not normalized:
@@ -235,7 +257,9 @@ class DailyPlaylist:
         self.locks = WeakValueDictionary()
 
     def _path(self, scope: str, config: dict) -> Path:
-        key = hashlib.sha256(f"{scope}:{playlist_id(config['link'])}".encode()).hexdigest()
+        link = config["link"]
+        identity = link if playlist_share_owner(link) else playlist_id(link)
+        key = hashlib.sha256(f"{scope}:{identity}".encode()).hexdigest()
         return self.root / f"{key}.json"
 
     def _read(self, path: Path) -> dict:
@@ -334,7 +358,10 @@ class DailyPlaylist:
         try:
             is_daily = scope == GLOBAL_SCOPE
             fetch = self.fetch if is_daily else self.fetch_playlist
-            payload = await fetch(playlist_id(config["link"]))
+            link = config["link"]
+            owner = playlist_share_owner(link)
+            options = {"owner": owner} if owner else {}
+            payload = await fetch(playlist_id(link), **options)
             diagnostics = payload.get("diagnostics")
             if isinstance(diagnostics, dict):
                 run["diagnostics"] = diagnostics
