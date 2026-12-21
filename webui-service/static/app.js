@@ -1967,7 +1967,8 @@ function renderQqPlaylists() {
     row.className = "switch-row qq-playlist-row";
     const status = qqPlaylistStatuses[scope];
     const record = qqPlaylistRecords[scope];
-    const name = scope === "all" ? "每日30首" : status?.name || ("QQ 歌单 · " + record.link.split("/").at(-1));
+    const name = scope === "all" ? "每日30首" :
+      record.name || status?.name || ("QQ 歌单 · " + record.link.split("/").at(-1));
     const enabled = qqPlaylistEnabled(scope);
     const details = document.createElement("span");
     details.textContent = `显示「${name}」`;
@@ -2030,7 +2031,11 @@ function openQqPlaylist(scope) {
   const status = qqPlaylistStatuses[scope];
   qqPlaylistScope = scope;
   $("#qq-playlist-title").textContent = !scope ? "新增 QQ 音乐歌单" :
-    scope === "all" ? "每日30首设置" : (status?.name || "QQ 音乐歌单") + "设置";
+    scope === "all" ? "每日30首设置" : (record?.name || status?.name || "QQ 音乐歌单") + "设置";
+  $("#qq-playlist-name-field").hidden = scope === "all";
+  $("#qq-playlist-name").value = record?.name || "";
+  $("#qq-playlist-delete").hidden = !scope || scope === "all";
+  showQqPlaylistDelete(false);
   $("#qq-daily-link").value = record?.link || "";
   $("#qq-daily-attempts").value = record?.attempts ?? 5;
   $("#qq-playlist-schedule").textContent = scope === "all"
@@ -2085,8 +2090,43 @@ async function setQqPlaylistEnabled(scope, enabled) {
   }
 }
 
+function showQqPlaylistDelete(show) {
+  $("#qq-playlist-actions").hidden = show;
+  $("#qq-playlist-delete-confirm").hidden = !show;
+  if (show) $("#qq-playlist-delete-cancel").focus();
+}
+
+function setQqPlaylistDialogBusy(busy) {
+  qqPlaylistBusy = busy;
+  for (const selector of ["#qq-playlist-close", "#qq-daily-refresh", "#qq-playlist-save", "#qq-playlist-name",
+    "#qq-daily-link", "#qq-daily-attempts", "#qq-playlist-delete", "#qq-playlist-delete-cancel",
+    "#qq-playlist-delete-submit", "#save-btn"]) {
+    $(selector).disabled = busy;
+  }
+}
+
+async function deleteQqPlaylist() {
+  const scope = qqPlaylistScope;
+  if (!scope.startsWith("playlist:") || !qqPlaylistRecords[scope] || qqPlaylistBusy || $("#save-btn").disabled) return;
+  setQqPlaylistDialogBusy(true);
+  qqPlaylistStatusSeq++;
+  try {
+    await persistQqPlaylistSettings({[QQ_DAILY_CONFIG_KEY]: JSON.stringify({[scope]: null})});
+    delete qqPlaylistStatuses[scope];
+    readQqPlaylistConfig();
+    if (qqPlaylistRecords[scope]) throw new Error("未确认歌单已删除，请重试。");
+    $("#qq-playlist-dialog").close();
+    $("#qq-playlist-add").focus();
+  } catch (error) {
+    showQqPlaylistDelete(false);
+    $("#qq-daily-status").textContent = error.message;
+  } finally {
+    setQqPlaylistDialogBusy(false);
+  }
+}
+
 async function saveQqPlaylist(refresh) {
-  if (qqPlaylistBusy || !$("#qq-playlist-form").reportValidity()) return;
+  if (qqPlaylistBusy || !$("#qq-playlist-delete-confirm").hidden || !$("#qq-playlist-form").reportValidity()) return;
   if ($("#save-btn").disabled) {
     $("#qq-daily-status").textContent = "正在保存其他设置，请稍后重试。";
     return;
@@ -2102,17 +2142,19 @@ async function saveQqPlaylist(refresh) {
     "playlist:" + Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
   const old = qqPlaylistRecords[scope];
   if (old?.enabled !== undefined) record.enabled = old.enabled;
-  const controls = ["#qq-playlist-close", "#qq-daily-refresh", "#qq-playlist-save", "#qq-daily-link", "#qq-daily-attempts", "#save-btn"]
-    .map((selector) => $(selector));
-  qqPlaylistBusy = true;
-  controls.forEach((control) => { control.disabled = true; });
+  const name = $("#qq-playlist-name").value.trim();
+  if (scope !== "all" && name) record.name = name;
+  setQqPlaylistDialogBusy(true);
   try {
-    if (old?.link !== record.link || old?.attempts !== record.attempts) {
+    if (old?.link !== record.link || old?.attempts !== record.attempts || old?.name !== record.name) {
       field.textContent = "正在保存歌单…";
       await persistQqPlaylistSettings({[QQ_DAILY_CONFIG_KEY]: JSON.stringify({[scope]: record})});
-      delete qqPlaylistStatuses[scope];
+      if (old?.link !== record.link) delete qqPlaylistStatuses[scope];
       readQqPlaylistConfig();
       qqPlaylistScope = scope;
+      $("#qq-playlist-delete").hidden = scope === "all";
+      $("#qq-playlist-title").textContent = scope === "all" ? "每日30首设置" :
+        (qqPlaylistRecords[scope]?.name || qqPlaylistStatuses[scope]?.name || "QQ 音乐歌单") + "设置";
       $("#qq-daily-link").value = qqPlaylistRecords[scope]?.link || link;
       if (!refresh) {
         $("#qq-playlist-dialog").close();
@@ -2131,8 +2173,7 @@ async function saveQqPlaylist(refresh) {
   } catch (error) {
     field.textContent = error.message;
   } finally {
-    qqPlaylistBusy = false;
-    controls.forEach((control) => { control.disabled = false; });
+    setQqPlaylistDialogBusy(false);
     if (!refresh) void loadQqPlaylistStatuses();
   }
 }
@@ -2147,6 +2188,12 @@ $("#qq-playlist-form").addEventListener("submit", (event) => {
   return saveQqPlaylist(false);
 });
 $("#qq-daily-refresh").addEventListener("click", () => saveQqPlaylist(true));
+$("#qq-playlist-delete").addEventListener("click", () => showQqPlaylistDelete(true));
+$("#qq-playlist-delete-cancel").addEventListener("click", () => {
+  showQqPlaylistDelete(false);
+  $("#qq-playlist-delete").focus();
+});
+$("#qq-playlist-delete-submit").addEventListener("click", deleteQqPlaylist);
 
 function renderMusicUsers() {
   const panel = $("#public-users-panel");

@@ -124,7 +124,7 @@ def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -
         if patch and record is None:
             result[scope] = None
             continue
-        optional = {"enabled"} if is_playlist_scope(scope) else set()
+        optional = {"enabled", "name"} if is_playlist_scope(scope) else set()
         if not isinstance(record, dict) or set(record) - optional != {"link", "attempts"}:
             raise ValueError("QQ 日推账号配置无效")
         link, attempts = record["link"], record["attempts"]
@@ -145,6 +145,13 @@ def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -
             if type(record["enabled"]) is not bool:
                 raise ValueError("QQ 歌单开关设置无效")
             result[scope]["enabled"] = record["enabled"]
+        if "name" in record:
+            name = record["name"]
+            if (not isinstance(name, str) or len(name) > 80
+                    or re.search(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\ud800-\udfff]", name)):
+                raise ValueError("歌单名称须为 80 字以内的单行文字")
+            if name.strip():
+                result[scope]["name"] = name.strip()
     return result
 
 
@@ -238,7 +245,10 @@ class DailyPlaylist:
             return {}
 
     def snapshot(self, scope: str, config: dict) -> dict:
-        return self._read(self._path(scope, config)).get("snapshot", {})
+        snapshot = self._read(self._path(scope, config)).get("snapshot", {})
+        if snapshot and config.get("name"):
+            return {**snapshot, "name": config["name"]}
+        return snapshot
 
     def _log_attempt(self, run: dict, manual: bool, next_at: float | None) -> None:
         reason = run["reason"]

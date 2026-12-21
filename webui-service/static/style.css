@@ -615,6 +615,12 @@ body.is-public-reordering #public-selected .public-selected {
 .qq-playlist-dialog .modal-card { width: 100%; max-height: none; }
 .qq-playlist-dialog .modal-title { margin-bottom: 0; }
 .qq-playlist-status:empty { display: none; }
+.qq-playlist-delete { margin-right: auto; }
+.qq-playlist-delete-confirm {
+  padding: 10px 12px; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--surface-2);
+}
+.qq-playlist-delete-confirm .btn-row { margin-top: 0; }
 
 .modal-card {
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);

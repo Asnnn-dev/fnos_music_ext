@@ -1051,6 +1051,9 @@
   <dialog class="qq-playlist-dialog" id="qq-playlist-dialog" aria-labelledby="qq-playlist-title">
     <form id="qq-playlist-form" class="modal-card stack">
       <div class="modal-title" id="qq-playlist-title">新增 QQ 音乐歌单</div>
+      <label class="field" id="qq-playlist-name-field"><span>歌单名称</span>
+        <input class="input" id="qq-playlist-name" type="text" maxlength="80" placeholder="留空则使用 QQ 音乐原名">
+      </label>
       <label class="field"><span>QQ 音乐歌单分享链接</span>
         <input class="input" id="qq-daily-link" type="text" maxlength="4000" placeholder="粘贴从 QQ 音乐复制的分享链接" required autofocus>
       </label>
@@ -1059,7 +1062,16 @@
       </label>
       <p class="hint" id="qq-playlist-schedule"></p>
       <p class="hint qq-playlist-status" id="qq-daily-status" role="status"></p>
-      <div class="btn-row modal-actions">
+      <div class="qq-playlist-delete-confirm stack" id="qq-playlist-delete-confirm" hidden>
+        <p class="hint" id="qq-playlist-delete-warning">删除后，该歌单会从飞牛音乐移除，并停止自动刷新。QQ 音乐里的原歌单会保留。</p>
+        <div class="btn-row modal-actions">
+          <button class="btn" id="qq-playlist-delete-cancel" type="button">取消</button>
+          <button class="btn danger" id="qq-playlist-delete-submit" type="button"
+                  aria-describedby="qq-playlist-delete-warning">确认删除</button>
+        </div>
+      </div>
+      <div class="btn-row modal-actions" id="qq-playlist-actions">
+        <button class="btn danger qq-playlist-delete" id="qq-playlist-delete" type="button" hidden>删除歌单</button>
         <button class="btn" id="qq-playlist-close" type="button">关闭</button>
         <button class="btn" id="qq-daily-refresh" type="button">立即刷新</button>
         <button class="btn primary" id="qq-playlist-save" type="submit">保存</button>

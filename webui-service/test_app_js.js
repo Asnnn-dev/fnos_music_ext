@@ -3327,7 +3327,7 @@ test("QQ 音乐新增歌单单独保存并刷新，保留每日30首", async () 
   const configPath = "/app/fnmusic-ext/api/config";
   const maintenancePath = "/app/fnmusic-ext/api/maintenance/qq-daily";
   const daily = {link: "https://y.qq.com/n/ryqq/playlist/123", attempts: 5};
-  const record = {link: "https://y.qq.com/n/ryqq/playlist/456", attempts: 7};
+  const record = {link: "https://y.qq.com/n/ryqq/playlist/456", attempts: 7, name: "新歌推荐"};
   enqueue(configPath, {
     schema: {[key]: {}},
     values: {FNMUSIC_QQ_DAILY_ENABLED: "true", [key]: JSON.stringify({all: daily})},
@@ -3343,6 +3343,7 @@ test("QQ 音乐新增歌单单独保存并刷新，保留每日30首", async () 
     assert.strictEqual(els.get("#qq-playlist-dialog").open, true);
     assert.strictEqual(els.get("#qq-daily-link").value, "");
     els.get("#qq-daily-link").value = record.link;
+    els.get("#qq-playlist-name").value = " 新歌推荐 ";
     els.get("#qq-daily-attempts").value = "7";
     await els.get("#qq-daily-refresh").dispatch("click");
     const save = fetchCalls.find((call) => call.path === configPath && call.method === "PUT");
@@ -3353,6 +3354,28 @@ test("QQ 音乐新增歌单单独保存并刷新，保留每日30首", async () 
   } finally {
     globalThis.crypto.getRandomValues = random;
   }
+});
+
+test("QQ 歌单仅在确认后删除自加项，保留每日30首", async () => {
+  const key = "FNMUSIC_QQ_DAILY_BY_SCOPE";
+  const configPath = "/app/fnmusic-ext/api/config";
+  const scope = "playlist:" + "01".repeat(16);
+  const daily = {link: "https://y.qq.com/n/ryqq/playlist/123", attempts: 5};
+  const added = {link: "https://y.qq.com/n/ryqq/playlist/456", attempts: 7, name: "新歌推荐"};
+  enqueue(configPath, {schema: {[key]: {}}, values: {[key]: JSON.stringify({all: daily, [scope]: added})}});
+  await global.loadConfig();
+  global.openQqPlaylist(scope);
+  assert.strictEqual(els.get("#qq-playlist-name").value, "新歌推荐");
+  await els.get("#qq-playlist-delete").dispatch("click");
+  assert.strictEqual(els.get("#qq-playlist-delete-confirm").hidden, false);
+  assert.ok(!fetchCalls.some((call) => call.method === "PUT"));
+  enqueue(configPath, {values: {[key]: JSON.stringify({all: daily})}});
+  await els.get("#qq-playlist-delete-submit").dispatch("click");
+  const call = fetchCalls.filter((request) => request.method === "PUT").at(-1);
+  assert.deepStrictEqual(JSON.parse(JSON.parse(call.body).values[key]), {[scope]: null});
+  assert.deepStrictEqual(vm.runInThisContext("qqPlaylistRecords"), {all: daily});
+  global.openQqPlaylist("all");
+  assert.strictEqual(els.get("#qq-playlist-delete").hidden, true);
 });
 
 test("QQ 歌单行内开关只保存对应歌单，保留链接和每日尝试次数", async () => {

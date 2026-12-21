@@ -237,6 +237,8 @@ def test_added_qq_playlist_has_independent_refresh_and_accepts_unchanged_source(
         await service.refresh(qqdaily.GLOBAL_SCOPE, config)
         assert len(service.snapshot(qqdaily.GLOBAL_SCOPE, config)["tracks"]) == 30
         assert len(service.snapshot(scope, config)["tracks"]) == 45
+        assert service.snapshot(scope, {**config, "name": "我的歌单"})["name"] == "我的歌单"
+        assert service.snapshot(scope, config)["name"] == "周末听歌"
         assert qqdaily.playlist_scope(qqdaily.playlist_guid(scope)) == scope
 
     asyncio.run(run())

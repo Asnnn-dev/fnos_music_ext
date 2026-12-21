@@ -58,6 +58,24 @@ def test_qq_daily_attempts_save_leaves_previous_personal_setting_intact(env_file
     assert json.loads(webui.read_env()[key]) == {"all": updated, "user:alice": original}
 
 
+def test_qq_playlist_name_and_delete_persist_without_touching_other_records(env_file):
+    key = webui.qqdaily.CONFIG_KEY
+    daily = {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5}
+    additional = {"link": "https://y.qq.com/n/ryqq/playlist/456", "attempts": 7, "enabled": False}
+    scope = "playlist:" + "a" * 32
+    env_file.write_text(BASE_ENV + f"{key}='{json.dumps({'all': daily})}'\n", encoding="utf-8")
+    label = "周末 DJ's 歌单"
+    named = {**additional, "name": f"  {label}  "}
+    webui.write_env(webui.validate_updates({key: json.dumps({scope: named})}))
+    assert json.loads(webui.read_env()[key]) == {"all": daily, scope: {**named, "name": label}}
+
+    webui.write_env(webui.validate_updates({key: json.dumps({scope: additional})}))
+    assert json.loads(webui.read_env()[key]) == {"all": daily, scope: additional}
+
+    webui.write_env(webui.validate_updates({key: json.dumps({scope: None})}))
+    assert json.loads(webui.read_env()[key]) == {"all": daily}
+
+
 @pytest.mark.parametrize("location, status", [
     ("https://i.y.qq.com/n2/m/share/details/taoge.html?channelId=100&id=123", 200),
     ("https://i.y.qq.com/n2/m/share/details/song.html?id=123", 400),
