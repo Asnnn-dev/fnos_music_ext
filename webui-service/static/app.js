@@ -570,7 +570,10 @@ function switchPage(page) {
   }
 
   if (page === "playlist-downloads" && !playlistDownloadState.loaded) loadPlaylistDownloads();
-  if (page === "quality" && !sidebarOrder.usersLoaded) void loadSidebarOrderUsers();
+  if (page === "quality") {
+    if (!sidebarOrder.usersLoaded) void loadSidebarOrderUsers();
+    refreshQqPlaylistPanel();
+  }
   if (page === "playlist-download-tasks") loadPlaylistDownloadTasks();
   else clearTimeout(playlistTaskRefreshTimer);
   if (page === "about") loadAbout().catch((exc) => { $("#about-logs").textContent = "加载失败：" + exc.message; });
@@ -1653,7 +1656,10 @@ $("#platform-test-disable-all").addEventListener("click", () => {
 
 /* -------------------------------------------------------------- 飞牛音乐侧栏排序 */
 const sidebarOrderApi = "/api/maintenance/sidebar-order";
-const sidebarOrder = { usersLoaded: false, sequence: 0, items: [], revision: null, dirty: false, busy: false, drag: null };
+const sidebarOrder = {
+  usersLoaded: false, sequence: 0, items: [], baseItems: [], revision: null,
+  dirty: false, busy: false, loading: false, drag: null,
+};
 const requestSidebarOrder = body => api(sidebarOrderApi, {
   method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
 }, 10000);
@@ -1711,28 +1717,62 @@ async function loadSidebarOrderUsers() {
   await loadSidebarOrder();
 }
 
-async function loadSidebarOrder() {
-  const sequence = ++sidebarOrder.sequence;
+function mergeSidebarOrderDraft(items) {
+  const incoming = new Map(items.map((item) => [item.id, item]));
+  const original = new Map(sidebarOrder.baseItems.map((item) => [item.id, item]));
+  const previous = sidebarOrder.baseItems.filter((item) => incoming.has(item.id));
+  const remote = items.filter((item) => original.has(item.id));
+  if (previous.some((item, index) => item.id !== remote[index].id || item.visible !== remote[index].visible)) {
+    return null;
+  }
+  const draft = sidebarOrder.items.filter((item) => incoming.has(item.id))
+    .map((item) => ({...incoming.get(item.id), visible: item.visible}));
+  return [...draft, ...items.filter((item) => !original.has(item.id))];
+}
+
+function acceptSidebarOrder(data, items = data.items) {
+  sidebarOrder.baseItems = data.items.map((item) => ({...item}));
+  sidebarOrder.items = items;
+  sidebarOrder.revision = data.revision;
+}
+
+async function loadSidebarOrder({automatic = false} = {}) {
   const user = $("#sidebar-order-user").value;
+  if (automatic && (!user || sidebarOrder.busy || sidebarOrder.loading || sidebarOrder.drag)) return;
+  const sequence = ++sidebarOrder.sequence;
   const status = $("#sidebar-order-status");
-  Object.assign(sidebarOrder, { items: [], dirty: false, revision: null });
-  renderSidebarOrder();
+  const previousRevision = sidebarOrder.revision;
+  if (!automatic) {
+    Object.assign(sidebarOrder, { items: [], baseItems: [], dirty: false, revision: null });
+    renderSidebarOrder();
+    status.textContent = user ? "正在读取侧栏歌单…" : "请选择飞牛音乐用户。";
+  }
   if (!user) {
-    status.textContent = "请选择飞牛音乐用户。";
+    sidebarOrder.loading = false;
     return;
   }
-  status.textContent = "正在读取侧栏歌单…";
+  sidebarOrder.loading = true;
   try {
     const data = await requestSidebarOrder({ user_guid: user });
     if (sequence !== sidebarOrder.sequence) return;
-    Object.assign(sidebarOrder, { items: data.items, revision: data.revision });
-    status.textContent = data.items.length
-      ? "拖动把手或使用上下按钮调整位置。保存后刷新飞牛音乐。"
-      : "请用该账号打开飞牛音乐加载侧栏，再点「重新读取」。";
+    if (automatic && (sidebarOrder.busy || sidebarOrder.drag || previousRevision !== sidebarOrder.revision)) return;
+    if (automatic && JSON.stringify(sidebarOrder.baseItems) === JSON.stringify(data.items)
+        && sidebarOrder.revision === data.revision) return;
+    const items = automatic && sidebarOrder.dirty ? mergeSidebarOrderDraft(data.items) : data.items;
+    if (items === null) {
+      status.textContent = "侧栏顺序或显示状态已在其他窗口更改，重新读取后可继续编辑。";
+      return;
+    }
+    acceptSidebarOrder(data, items);
+    status.textContent = !items.length ? "请用该账号打开飞牛音乐加载侧栏。"
+      : sidebarOrder.dirty ? "已更新歌单列表，保留你尚未保存的调整。"
+        : "拖动把手或使用上下按钮调整位置。保存后刷新飞牛音乐。";
+    renderSidebarOrder();
   } catch (error) {
-    if (sequence === sidebarOrder.sequence) status.textContent = error.message;
+    if (sequence === sidebarOrder.sequence && !automatic) status.textContent = error.message;
+  } finally {
+    if (sequence === sidebarOrder.sequence) sidebarOrder.loading = false;
   }
-  if (sequence === sidebarOrder.sequence) renderSidebarOrder();
 }
 
 async function saveSidebarOrder() {
@@ -1746,7 +1786,8 @@ async function saveSidebarOrder() {
       user_guid: $("#sidebar-order-user").value, revision,
       ids: items.map(item => item.id), hidden: items.filter(item => !item.visible).map(item => item.id),
     });
-    Object.assign(sidebarOrder, { items: data.items, revision: data.revision, dirty: false });
+    acceptSidebarOrder(data);
+    sidebarOrder.dirty = false;
     status.textContent = "已保存。刷新飞牛音乐即可查看新顺序。";
   } catch (error) {
     status.textContent = error.message;
@@ -1924,6 +1965,7 @@ function qqDailyStatusMessage(status, enabled = true) {
   };
   const parts = [status.failure_detail || messages[status.reason] || "等待拉取"];
   if (status.source_day) parts.push("已展示 " + status.source_day + " · " + status.track_count + " 首");
+  else if (status.track_count === 0) parts.push("0 首");
   if (status.observed_day && status.observed_day !== status.source_day) {
     parts.push("QQ 来源日期 " + status.observed_day);
   }
@@ -2025,6 +2067,12 @@ async function loadQqPlaylistStatuses() {
   }
 }
 
+function refreshQqPlaylistPanel() {
+  if (currentPage !== "quality" || !configSchema[QQ_DAILY_CONFIG_KEY]) return;
+  void loadQqPlaylistStatuses();
+  if (sidebarOrder.usersLoaded) void loadSidebarOrder({automatic: true});
+}
+
 function openQqPlaylist(scope) {
   const record = qqPlaylistRecords[scope];
   const status = qqPlaylistStatuses[scope];
@@ -2086,6 +2134,7 @@ async function setQqPlaylistEnabled(scope, enabled) {
     $("#qq-playlist-list").removeAttribute("aria-busy");
     readQqPlaylistConfig();
     if (focus) $(selector)?.focus();
+    refreshQqPlaylistPanel();
   }
 }
 
@@ -2123,6 +2172,7 @@ async function deleteQqPlaylist() {
     $("#qq-daily-status").textContent = error.message;
   } finally {
     setQqPlaylistDialogBusy(false);
+    refreshQqPlaylistPanel();
   }
 }
 
@@ -2175,7 +2225,7 @@ async function saveQqPlaylist(refresh) {
     field.textContent = error.message;
   } finally {
     setQqPlaylistDialogBusy(false);
-    if (!refresh) void loadQqPlaylistStatuses();
+    refreshQqPlaylistPanel();
   }
 }
 
@@ -6414,7 +6464,5 @@ $("#playlist-tasks-next")?.addEventListener("click", () => {
   void checkActiveConfigJob();
   if ($("#public-playlists-enabled").checked) await showPublicBrowser();
   setInterval(loadStatus, 15000);
-  setInterval(() => {
-    if ($("#qq-daily-settings").getClientRects().length) void loadQqPlaylistStatuses();
-  }, 30000);
+  setInterval(refreshQqPlaylistPanel, 10000);
 })();

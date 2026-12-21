@@ -162,7 +162,7 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
     monkeypatch.setattr(proxy_app, "_netease_account_playlist_allowed", lambda user: False)
     monkeypatch.setattr(proxy_app, "_observe_official_playlists", AsyncMock())
     monkeypatch.setattr(proxy_app, "_online_favorite_set_for_user", AsyncMock(return_value=set()))
-    monkeypatch.setattr(proxy_app.sidebar_order, "apply_sidebar_order", lambda *args, **kwargs: None)
+    monkeypatch.setattr(proxy_app, "_HOME", str(tmp_path))
 
     async def auth(request, _upstream):
         user = request.headers.get("x-test-user")
@@ -192,14 +192,29 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
         assert [track["title"].removeprefix("☁️ ") for track in result["list"]] == [
             row["title"] for row in tracks[10:20]]
     scope = "playlist:" + "c" * 32
-    added = {"link": "https://y.qq.com/n/ryqq/playlist/456", "attempts": 7}
-    fetch.return_value = {"name": "周末听歌", "tracks": rows("B", 45)}
-    asyncio.run(service.refresh(scope, added, manual=True))
+    added = {"link": "https://y.qq.com/n/ryqq/playlist/456", "attempts": 7, "name": "周末听歌"}
     configs = {qqdaily.GLOBAL_SCOPE: config, scope: added}
     monkeypatch.setitem(proxy_app.CONF, "qq_daily_by_scope", json.dumps(configs))
-    added_guid = proxy_app.fake_official_guid(qqdaily.playlist_guid(scope))
+    real_guid = qqdaily.playlist_guid(scope)
+    added_guid = proxy_app.fake_official_guid(real_guid)
     added_detail = f"/music/api/v1/playlist/detail?guid={added_guid}"
     added_tracks = f"/music/api/v1/track/playlist-detail/list?playlistGUID={added_guid}"
+
+    def sidebar():
+        return asyncio.run(proxy_app._maintenance_request(
+            "POST", proxy_app.SIDEBAR_ORDER_PATH, {"user_guid": "alice"}))[1]["items"]
+
+    assert {"id": real_guid, "name": "周末听歌", "visible": True} in sidebar()
+    empty = client.get(added_detail, headers=alice).json()["data"]
+    assert (empty["name"], empty["trackCount"]) == ("周末听歌", 0)
+    assert client.get(added_tracks, headers=alice).json()["data"]["list"] == []
+    fetch.return_value = {"fetch_error": True}
+    assert asyncio.run(service.refresh(scope, added, manual=True))["reason"] == "network"
+    assert any(card["guid"] == real_guid and card["trackCount"] == 0
+               for card in client.get(path, headers=alice).json()["data"]["list"])
+
+    fetch.return_value = {"name": "来源歌单名", "tracks": rows("B", 45)}
+    asyncio.run(service.refresh(scope, added, manual=True))
     assert [card["name"] for card in client.get(path, headers=alice).json()["data"]["list"]] == [
         qqdaily.NAME, "周末听歌",
     ]
@@ -209,6 +224,7 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
     monkeypatch.setitem(proxy_app.CONF, "qq_daily_by_scope", json.dumps(configs))
     assert [card["name"] for card in client.get(path, headers=alice).json()["data"]["list"]] == [qqdaily.NAME]
     assert client.get(added_detail, headers=alice).json()["code"] != 0
+    assert all(item["id"] != real_guid for item in sidebar())
     assert client.get(path).json()["data"]["list"] == []
     assert client.get(detail).json()["code"] != 0
     assert client.get(url).json()["code"] != 0

@@ -3322,6 +3322,27 @@ test("公共歌单用户：切换保留草稿、仅提交修改用户、新用�
   await global.loadConfig();
 });
 
+test("自动更新侧栏时合并新歌单，并保留未保存的顺序和显示设置", async () => {
+  const route = "/app/fnmusic-ext/api/maintenance/sidebar-order";
+  const first = {id: "a", name: "每日30首", visible: true};
+  const second = {id: "b", name: "新歌推荐", visible: true};
+  const added = {id: "c", name: "百万收藏", visible: true};
+  els.get("#sidebar-order-user").value = "paired-user";
+  enqueue(route, {revision: "one", items: [first, second]});
+  await global.loadSidebarOrder();
+  vm.runInThisContext(`sidebarOrder.items = [sidebarOrder.items[1], {...sidebarOrder.items[0], visible: false}];
+    sidebarOrder.dirty = true;`);
+  enqueue(route, {revision: "two", items: [first, second, added]});
+  await global.loadSidebarOrder({automatic: true});
+  assert.deepStrictEqual(vm.runInThisContext("sidebarOrder.items"), [second, {...first, visible: false}, added]);
+  assert.strictEqual(vm.runInThisContext("sidebarOrder.revision"), "two");
+  assert.strictEqual(vm.runInThisContext("sidebarOrder.dirty"), true);
+
+  enqueue(route, {revision: "outside", items: [second, added, first]});
+  await global.loadSidebarOrder({automatic: true});
+  assert.strictEqual(vm.runInThisContext("sidebarOrder.revision"), "two");
+});
+
 test("QQ 音乐新增歌单单独保存并刷新，保留每日30首", async () => {
   const key = "FNMUSIC_QQ_DAILY_BY_SCOPE";
   const configPath = "/app/fnmusic-ext/api/config";

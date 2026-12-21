@@ -126,11 +126,18 @@ def _view(state):
     ]}
 
 
-def manage(home, body):
+def manage(home, body, *, refresh_items=None):
     user = body["user_guid"]
     file = _file(home, user)
     try:
         state = _read(file)
+        if refresh_items is not None:
+            items = refresh_items((state or {}).get("items") or [])
+            if state is not None:
+                state["items"] = items
+            elif items:
+                ids, hidden = _legacy(user)
+                state = {"version": 1, "items": items, "ids": ids, "hidden": hidden}
         if "ids" not in body:
             return 200, _view(state)
         if not state or body["revision"] != _revision(state):

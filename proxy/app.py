@@ -6946,9 +6946,20 @@ def _qq_playlist_configs(*, include_disabled: bool = False) -> dict:
     }
 
 
+def _qq_config_snapshot(scope: str, config: dict) -> dict:
+    snapshot = _qq_daily_service().snapshot(scope, config)
+    if snapshot:
+        return snapshot
+    name = config.get("name") or (
+        qqdaily.NAME if scope == qqdaily.GLOBAL_SCOPE
+        else f"QQ 歌单 · {qqdaily.playlist_id(config['link'])}"
+    )
+    return {"name": name, "updated_at": 0, "tracks": []}
+
+
 def _qq_daily_snapshot() -> dict:
     config = _qq_playlist_configs().get(qqdaily.GLOBAL_SCOPE)
-    return _qq_daily_service().snapshot(qqdaily.GLOBAL_SCOPE, config) if config else {}
+    return _qq_config_snapshot(qqdaily.GLOBAL_SCOPE, config) if config else {}
 
 
 def _qq_playlist_snapshot(guid: str) -> dict:
@@ -6956,7 +6967,18 @@ def _qq_playlist_snapshot(guid: str) -> dict:
     if scope == qqdaily.GLOBAL_SCOPE:
         return _qq_daily_snapshot()
     config = _qq_playlist_configs().get(scope)
-    return _qq_daily_service().snapshot(scope, config) if config else {}
+    return _qq_config_snapshot(scope, config) if config else {}
+
+
+def _sidebar_items_with_qq_playlists(items: list[dict]) -> list[dict]:
+    live = [{"id": qqdaily.playlist_guid(scope), "name": _qq_config_snapshot(scope, config)["name"][:240]}
+            for scope, config in _qq_playlist_configs().items()]
+    first_qq = next((index for index, item in enumerate(items) if qqdaily.playlist_scope(item["id"])), None)
+    others = [item for item in items if not qqdaily.playlist_scope(item["id"])]
+    if first_qq is None:
+        first_qq = next((index for index, item in enumerate(others)
+                         if not item["id"].startswith("recommend:")), len(others))
+    return others[:first_qq] + live + others[first_qq:]
 
 
 async def _qq_daily_scheduler() -> None:
@@ -7004,7 +7026,7 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
         status = await service.refresh(scope, config, manual=True) if body["refresh"] else service.status(scope, config)
         return 200, {"ok": True, "status": status}
     if method == "POST" and path == SIDEBAR_ORDER_PATH:
-        return sidebar_order.manage(_HOME, body)
+        return sidebar_order.manage(_HOME, body, refresh_items=_sidebar_items_with_qq_playlists)
     if path == PLAYLIST_DOWNLOAD_PATH:
         return await _manage_playlist_downloads(method, body)
     if method == "GET" and path == PLAYLIST_DOWNLOAD_TASKS_PATH:
@@ -15318,12 +15340,10 @@ async def playlist_list(request: Request):
     kinds = _recommend_injectable_kinds(user_guid)
     nm_on = _netease_account_playlist_allowed(user_guid)
     public_on = bool(CONF.get("public_playlists_enabled"))
-    qq_cards = []
-    for scope, config in _qq_playlist_configs().items():
-        guid = qqdaily.playlist_guid(scope)
-        snapshot = _qq_daily_service().snapshot(scope, config)
-        if snapshot:
-            qq_cards.append(_qq_daily_card(snapshot, guid=guid))
+    qq_cards = [
+        _qq_daily_card(_qq_config_snapshot(scope, config), guid=qqdaily.playlist_guid(scope))
+        for scope, config in _qq_playlist_configs().items()
+    ]
     if not kinds and not nm_on and not public_on and not qq_cards:
         # 两个推荐开关全关（或 shared 会话无任何可注入类型）且账号歌单关闭：不注入
         data = envelope.get("data")
