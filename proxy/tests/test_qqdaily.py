@@ -178,6 +178,10 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
     path = "/music/api/v1/playlist/list"
     assert client.get(path, headers=alice).json()["data"]["list"] == []
     asyncio.run(service.refresh(qqdaily.GLOBAL_SCOPE, config))
+    daily_path = service._path(qqdaily.GLOBAL_SCOPE, config)
+    previous_daily_state = json.loads(daily_path.read_text())
+    previous_daily_state["snapshot"].pop("name")
+    daily_path.write_text(json.dumps(previous_daily_state))
     monkeypatch.setitem(proxy_app.CONF, "qq_daily_by_scope",
                         json.dumps({qqdaily.GLOBAL_SCOPE: config, "user:alice": config}))
 
@@ -205,6 +209,7 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
             "POST", proxy_app.SIDEBAR_ORDER_PATH, {"user_guid": "alice"}))[1]["items"]
 
     assert {"id": real_guid, "name": "周末听歌", "visible": True} in sidebar()
+    assert {"id": qqdaily.GUID, "name": qqdaily.NAME, "visible": True} in sidebar()
     empty = client.get(added_detail, headers=alice).json()["data"]
     assert (empty["name"], empty["trackCount"]) == ("周末听歌", 0)
     assert client.get(added_tracks, headers=alice).json()["data"]["list"] == []

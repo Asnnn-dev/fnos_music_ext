@@ -6948,13 +6948,11 @@ def _qq_playlist_configs(*, include_disabled: bool = False) -> dict:
 
 def _qq_config_snapshot(scope: str, config: dict) -> dict:
     snapshot = _qq_daily_service().snapshot(scope, config)
-    if snapshot:
-        return snapshot
-    name = config.get("name") or (
+    name = snapshot.get("name") or config.get("name") or (
         qqdaily.NAME if scope == qqdaily.GLOBAL_SCOPE
         else f"QQ 歌单 · {qqdaily.playlist_id(config['link'])}"
     )
-    return {"name": name, "updated_at": 0, "tracks": []}
+    return {"updated_at": 0, "tracks": [], **snapshot, "name": name}
 
 
 def _qq_daily_snapshot() -> dict:
