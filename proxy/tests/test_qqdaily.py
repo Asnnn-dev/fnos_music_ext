@@ -42,7 +42,7 @@ def test_schedule_persists_limit_preserves_snapshot_and_allows_manual_retry(tmp_
         now += 86400
         assert (await service.refresh("all", config))["reason"] == "source_date"
         restarted = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
-        now += qqdaily.INTERVAL - 1
+        now += 59
         assert (await restarted.refresh("all", config))["attempts"] == 1
         assert fetch.await_count == 2
         now += 1
@@ -70,9 +70,11 @@ def test_schedule_persists_limit_preserves_snapshot_and_allows_manual_retry(tmp_
              entry["automatic_attempt"], entry["result"], entry["reason"]) for entry in entries] == [
         ("2026-12-17T00:00:00+08:00", 1, "automatic", 1, "success", "ready"),
         ("2026-12-18T00:00:00+08:00", 1, "automatic", 1, "failure", "source_date"),
-        ("2026-12-18T00:10:00+08:00", 2, "automatic", 2, "failure", "incomplete"),
-        ("2026-12-18T00:20:00+08:00", 3, "manual", None, "success", "ready"),
+        ("2026-12-18T00:01:00+08:00", 2, "automatic", 2, "failure", "incomplete"),
+        ("2026-12-18T00:11:00+08:00", 3, "manual", None, "success", "ready"),
     ]
+    assert entries[1]["next_retry_at"] == "2026-12-18T00:01:00+08:00"
+    assert entries[2]["next_retry_at"] is None
 
 
 def test_attempt_log_continues_from_legacy_counter_and_omits_exception_details(tmp_path):
@@ -95,6 +97,8 @@ def test_attempt_log_continues_from_legacy_counter_and_omits_exception_details(t
         "automatic_attempt": 3,
         "result": "failure",
         "reason": "network",
+        "failure_detail": "歌单请求失败",
+        "next_retry_at": "2026-12-18T01:10:00+08:00",
     }
 
 
@@ -111,10 +115,61 @@ def test_attempt_log_preserves_source_diagnostics_when_dates_do_not_match(tmp_pa
     fetch = AsyncMock(return_value={"updated_at": None, "tracks": rows(), "diagnostics": diagnostics})
     service = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
 
-    assert asyncio.run(service.refresh("all", config))["reason"] == "missing_date"
+    result = asyncio.run(service.refresh("all", config))
+    assert result["reason"] == "missing_date"
+    assert result["next_at"] == now + 45
     log = json.loads((service.root / "attempts.jsonl").read_text())
     assert log["reason"] == "missing_date"
     assert log["diagnostics"] == diagnostics
+    assert log["failure_detail"] == "洛雪与 QQ 的曲目相同，但顺序不同"
+    assert log["next_retry_at"] == "2026-12-19T00:00:45+08:00"
+
+
+def test_quick_stale_date_retries_revert_to_standard_interval(tmp_path):
+    now = datetime(2026, 12, 19, tzinfo=qqdaily.SHANGHAI).timestamp()
+    original = now
+    config = {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5}
+    fetch = AsyncMock(return_value={"updated_at": int(now) - 86400, "tracks": rows()})
+    service = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
+
+    async def run():
+        nonlocal now
+        for i, interval in enumerate((60, 60, 60, 600), start=1):
+            result = await service.refresh("all", config)
+            assert result["reason"] == "source_date"
+            assert result["attempts"] == i
+            assert result["next_at"] == now + interval
+            now += interval - 1
+            assert (await service.refresh("all", config))["attempts"] == i
+            now += 1
+        fetch.return_value = {"updated_at": int(now), "tracks": rows()}
+        assert (await service.refresh("all", config))["reason"] == "ready"
+
+    asyncio.run(run())
+    assert now == original + 780
+
+
+def test_track_mismatch_retry_survives_restart_and_does_not_skip_validation(tmp_path):
+    now = datetime(2026, 12, 19, tzinfo=qqdaily.SHANGHAI).timestamp()
+    config = {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5}
+    fetch = AsyncMock(return_value={"updated_at": None, "tracks": rows(), "diagnostics": {
+        "qq": {"updated_at": int(now)}, "failed_check": "different_tracks",
+    }})
+    service = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
+
+    async def run():
+        nonlocal now
+        assert (await service.refresh("all", config))["reason"] == "missing_date"
+        assert service.snapshot("all", config) == {}
+        restarted = qqdaily.DailyPlaylist(tmp_path, fetch, lambda: now)
+        now += 44
+        assert (await restarted.refresh("all", config))["attempts"] == 1
+        now += 1
+        fetch.return_value = {"updated_at": int(now), "tracks": rows()}
+        assert (await restarted.refresh("all", config))["reason"] == "ready"
+
+    asyncio.run(run())
+    assert fetch.await_count == 2
 
 
 @pytest.mark.parametrize("sync_all", [False, True])

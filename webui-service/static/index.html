@@ -306,7 +306,7 @@
               <input class="input" id="qq-daily-link" type="text" inputmode="url" placeholder="粘贴从 QQ 音乐复制的歌单分享链接"></label>
             <label class="field"><span>每日自动尝试次数</span>
               <input class="input" id="qq-daily-attempts" type="number" min="1" max="144" step="1" value="5"></label>
-            <p class="hint">北京时间 00:00 首次尝试，未成功时每 10 分钟再试。</p>
+            <p class="hint">北京时间 00:00 首次尝试。QQ 仍是昨天时，最多每分钟重试 3 次。两路曲目不一致时，约 45 秒后重试。其他情况间隔 10 分钟。</p>
             <div class="btn-row">
               <button class="btn" id="qq-daily-refresh" type="button" disabled>立即刷新</button>
             </div>

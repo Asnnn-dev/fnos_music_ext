@@ -23,6 +23,10 @@ GLOBAL_SCOPE = "all"
 MAINTENANCE_PATH = "/api/maintenance/qq-daily"
 DEFAULT_ATTEMPTS = 5
 INTERVAL = 600
+STALE_DATE_INTERVAL = 60
+STALE_DATE_QUICK_RETRIES = 3
+TRACK_MISMATCH_INTERVAL = 45
+TRACK_MISMATCHES = {"different_tracks", "different_order"}
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 logger = logging.getLogger(__name__)
 
@@ -114,6 +118,69 @@ def china_day(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, SHANGHAI).date().isoformat()
 
 
+def _failure_detail(run: dict) -> str | None:
+    reason = run.get("reason")
+    failed_check = (run.get("diagnostics") or {}).get("failed_check")
+    details = {
+        "different_tracks": "洛雪与 QQ 返回的曲目不同",
+        "different_order": "洛雪与 QQ 的曲目相同，但顺序不同",
+        "lx_page_mtime_mismatch": "洛雪分页返回的更新时间不一致",
+        "lx_incomplete_page": "洛雪返回的分页曲目不完整",
+        "lx_track_count": "洛雪返回的曲目数未通过 30 首校验",
+        "qq_track_count": "QQ 返回的曲目数未通过 30 首校验",
+        "lx_incomplete": "洛雪标记返回的歌单不完整",
+        "lx_missing_track_id": "洛雪返回的曲目缺少标识",
+        "qq_missing_track_id": "QQ 返回的曲目缺少标识",
+        "lx_request_failed": "洛雪歌单请求失败",
+        "qq_request_failed": "QQ 歌单请求失败",
+        "qq_api_error": "QQ 歌单接口返回错误",
+        "lx_invalid_mtime": "洛雪返回的更新时间无效",
+        "qq_invalid_mtime": "QQ 返回的更新时间无效",
+        "qq_missing_mtime": "QQ 没有提供更新时间",
+    }
+    if reason == "source_date":
+        observed = run.get("observed_day")
+        return f"歌单更新时间属于 {observed}，未通过日期校验" if observed else "歌单日期未通过校验"
+    if failed_check in details and reason in {"missing_date", "network", "incomplete"}:
+        return details[failed_check]
+    return {
+        "missing_date": "没有可用于校验的有效更新时间",
+        "incomplete": "曲目数量或曲目标识未通过 30 首校验",
+        "network": "歌单请求失败",
+        "interrupted": "抓取中断",
+        "storage": "歌单状态写入失败",
+    }.get(reason)
+
+
+def _set_retry_interval(run: dict) -> None:
+    diagnostics = run.get("diagnostics") or {}
+    qq_time = (diagnostics.get("qq") or {}).get("updated_at")
+    qq_day = run.get("observed_day")
+    if type(qq_time) is int and qq_time > 0:
+        try:
+            qq_day = china_day(qq_time)
+        except (ValueError, OverflowError, OSError):
+            pass
+    yesterday = china_day(run["automatic_at"] - 86400)
+    if qq_day == yesterday:
+        stale_checks = run.get("stale_date_checks", 0) + 1
+        run["stale_date_checks"] = stale_checks
+        if stale_checks <= STALE_DATE_QUICK_RETRIES:
+            run["retry_interval"] = STALE_DATE_INTERVAL
+    else:
+        run.pop("stale_date_checks", None)
+        if diagnostics.get("failed_check") in TRACK_MISMATCHES:
+            run["retry_interval"] = TRACK_MISMATCH_INTERVAL
+
+
+def _next_automatic_at(run: dict, snapshot: dict, limit: int, now: float) -> float | None:
+    day = china_day(now)
+    if snapshot.get("day") == day or run.get("attempts", 0) >= limit:
+        return None
+    due = max(now, run.get("automatic_at", 0) + run.get("retry_interval", INTERVAL))
+    return due if china_day(due) == day else None
+
+
 def _atomic_write(path: Path, state: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".qq-daily-")
@@ -156,7 +223,7 @@ class DailyPlaylist:
     def snapshot(self, scope: str, config: dict) -> dict:
         return self._read(self._path(scope, config)).get("snapshot", {})
 
-    def _log_attempt(self, run: dict, manual: bool) -> None:
+    def _log_attempt(self, run: dict, manual: bool, next_at: float | None) -> None:
         reason = run["reason"]
         entry = {
             "started_at": datetime.fromtimestamp(run["checked_at"], SHANGHAI).isoformat(timespec="seconds"),
@@ -170,6 +237,10 @@ class DailyPlaylist:
         if diagnostics is not None:
             entry["diagnostics"] = diagnostics
             entry["observed_day"] = run.get("observed_day")
+        if reason != "ready":
+            entry["failure_detail"] = _failure_detail(run)
+            entry["next_retry_at"] = (datetime.fromtimestamp(next_at, SHANGHAI).isoformat(timespec="seconds")
+                                      if next_at is not None else None)
         try:
             with (self.root / "attempts.jsonl").open("a", encoding="utf-8") as log:
                 log.write(json.dumps(entry, separators=(",", ":")) + "\n")
@@ -185,12 +256,12 @@ class DailyPlaylist:
         today = snapshot.get("day") == day
         count = run.get("attempts", 0)
         limit = config["attempts"]
-        due = max(now, run.get("automatic_at", 0) + INTERVAL)
         return {"day": day, "source_day": snapshot.get("day"), "observed_day": run.get("observed_day"),
                 "track_count": len(snapshot.get("tracks", [])), "attempts": count, "limit": limit,
                 "reason": run.get("reason", "ready" if today else "waiting"),
                 "checked_at": run.get("checked_at"),
-                "next_at": None if today or count >= limit or china_day(due) != day else due}
+                "failure_detail": _failure_detail(run),
+                "next_at": _next_automatic_at(run, snapshot, limit, now)}
 
     async def refresh(self, scope: str, config: dict, *, manual: bool = False) -> dict:
         path = self._path(scope, config)
@@ -207,26 +278,27 @@ class DailyPlaylist:
             if run.get("day") != day:
                 run = {"day": day, "attempts": 0}
                 state["run"] = run
-            if not manual and (state.get("snapshot", {}).get("day") == day
-                               or run["attempts"] >= config["attempts"]
-                               or now < run.get("automatic_at", 0) + INTERVAL):
+            due = _next_automatic_at(run, state.get("snapshot", {}), config["attempts"], now)
+            if not manual and (due is None or now < due):
                 return self.status(scope, config)
             run["fetches"] = run.get("fetches", run["attempts"]) + 1
             if not manual:
-                run.update(attempts=run["attempts"] + 1, automatic_at=now)
+                run.update(attempts=run["attempts"] + 1, automatic_at=now, retry_interval=INTERVAL)
             run.update(checked_at=now, reason="interrupted", observed_day=None)
             run.pop("diagnostics", None)
             _atomic_write(path, state)
 
             try:
                 await self._fetch_snapshot(config, state, run)
+                if not manual and run["reason"] != "ready":
+                    _set_retry_interval(run)
                 try:
                     _atomic_write(path, state)
                 except OSError:
                     run["reason"] = "storage"
                     raise
             finally:
-                self._log_attempt(run, manual)
+                self._log_attempt(run, manual, self.status(scope, config)["next_at"])
             return self.status(scope, config)
 
     async def _fetch_snapshot(self, config: dict, state: dict, run: dict) -> None:

@@ -1941,7 +1941,7 @@ function qqDailyStatusMessage(status) {
     missing_date: "QQ 未返回更新时间", incomplete: "QQ 曲目不满 30 首或含无效条目",
     network: "QQ 音源请求失败", interrupted: "上一轮请求中断",
   };
-  const parts = [messages[status.reason] || "等待拉取"];
+  const parts = [status.failure_detail || messages[status.reason] || "等待拉取"];
   if (status.source_day) parts.push("已展示 " + status.source_day + " · " + status.track_count + " 首");
   if (status.observed_day && status.observed_day !== status.source_day) {
     parts.push("QQ 来源日期 " + status.observed_day);
@@ -1949,6 +1949,10 @@ function qqDailyStatusMessage(status) {
   parts.push("自动尝试 " + status.attempts + "/" + status.limit + " 次");
   if (status.reason !== "ready" && status.attempts >= status.limit) {
     parts.push("今日自动尝试已用完，可立即刷新");
+  } else if (status.reason !== "ready" && status.next_at) {
+    parts.push("下次自动尝试 " + new Date(status.next_at * 1000).toLocaleTimeString("zh-CN", {
+      timeZone: "Asia/Shanghai", hour12: false,
+    }) + "（北京时间）");
   }
   return parts.join(" · ");
 }

@@ -6918,14 +6918,18 @@ def _qq_daily_snapshot() -> dict:
 
 async def _qq_daily_scheduler() -> None:
     while True:
+        delay = 15.0
         if CONF.get("lx_enabled"):
             config = _qq_daily_config()
             if config:
                 try:
-                    await _qq_daily_service().refresh(qqdaily.GLOBAL_SCOPE, config)
+                    status = await _qq_daily_service().refresh(qqdaily.GLOBAL_SCOPE, config)
+                    next_at = status.get("next_at")
+                    if next_at is not None and not status.get("busy"):
+                        delay = min(delay, max(1.0, next_at - time.time()))
                 except OSError as error:
                     logger.warning("QQ daily state update failed: %s", type(error).__name__)
-        await asyncio.sleep(15)
+        await asyncio.sleep(delay)
 
 
 def _qq_daily_card(snapshot: dict, raw_guid: str = "") -> dict:
