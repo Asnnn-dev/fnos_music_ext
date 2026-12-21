@@ -153,8 +153,9 @@ def test_favorite_list_online_entry_matches_official_shape():
         assert online_item["artists"][0]["name"] == "未知艺术家"
         assert online_item["album"]["name"] == "未知专辑"
         assert online_item["isFavorite"] is True
-        # 官方独有字段继承模板结构（App 端严格解析需要字段集对齐）
-        assert online_item["codec"] == "alac"
+        # 保留字段结构，源站规格未知时不继承本地模板的编码。
+        assert online_item["codec"] == ""
+        assert online_item["audioSpec"]["size"] == 0
 
 
 def test_stream_head_and_path_form_guid():

@@ -468,7 +468,7 @@ def test_enabled_playlist_saves_media_to_library_once(tmp_path, monkeypatch):
     monkeypatch.setitem(CONF, "tee_save_enabled", False)
     monkeypatch.setitem(CONF, "fav_auto_bind", False)
     monkeypatch.setattr(appmod, "_schedule_library_scan", lambda headers: None)
-    monkeypatch.setattr(appmod, "_check_audio_file", lambda path: (True, ""))
+    monkeypatch.setattr(appmod, "_check_audio_file", lambda path, *, repair_tail=False: (True, ""))
     monkeypatch.setattr(appmod, "_full_fetch_tasks", {})
     monkeypatch.setattr(appmod, "_full_fetch_failed", {})
     app.state.upstream_client = _upstream_authed()

@@ -657,6 +657,8 @@ def test_slow_descriptor_preserves_aggregate_and_refreshes_cache(monkeypatch, wa
                 return httpx.Response(200, json={"data": {"sources": [
                     {"name": "实际脚本", "url": "http://s1/one.js", "platforms": ["kg"]},
                 ]}})
+            if request.url.path != "/api/v1/search":
+                return httpx.Response(404)
             search_calls.append(request)
             return httpx.Response(200, json={"ok": True, "items": [{
                 "id": "lx:kg:slow", "lx_source": "kg", "title": "晴天", "artist": "周杰伦",
