@@ -1355,7 +1355,7 @@ def test_open_stream_blacklisted_guid_lx_requests_320k_mp3(env, monkeypatch):
 async def test_corrupt_stream_tee_retries_only_after_writer_released(env, monkeypatch, asgi_audio):
     guid = "online:kuwo:99009"
     monkeypatch.setitem(CONF, "tee_save_enabled", True)
-    monkeypatch.setattr(appmod, "_check_audio_file", lambda path: (False, "decode_error"))
+    monkeypatch.setattr(appmod, "_check_audio_file", lambda path, **kwargs: (False, "decode_error"))
     appmod._LOSSLESS_BAD.clear()
     registrations = []
     def register(request, track_guid, reason):
@@ -1439,6 +1439,15 @@ async def test_lx_stream_tee_decode_error_preserves_only_complete_audio(
     monkeypatch.setattr(appmod, "write_audio_tags", lambda *args: None)
     monkeypatch.setattr(appmod, "_dispatch_official_binding", lambda *args: None)
 
+    def repair_tail(path, _detail):
+        # Packet boundary validation is covered by test_flac_tail. Fake its
+        # verified repair here, so this test only exercises the tee lifecycle.
+        with open(path, "r+b") as fp:
+            fp.truncate(len(data) - len(b"ID3TRAIL"))
+        return True
+
+    monkeypatch.setattr(appmod, "_repair_flac_trailer", repair_tail)
+
     def fake_run(args, **kwargs):
         part = args[args.index("-i") + 1]
         with open(part, "rb") as f:
@@ -1483,7 +1492,7 @@ progress=end
     library = tmp_path / "library"
     if keep_flac:
         dest = library / "a - t.flac"
-        assert dest.read_bytes() == data
+        assert dest.read_bytes() == data[:-len(b"ID3TRAIL")]
         assert list(library.iterdir()) == [dest]
         assert len(finalized) == 1 and finalized[0]["dest"] == str(dest)
         assert registrations == []

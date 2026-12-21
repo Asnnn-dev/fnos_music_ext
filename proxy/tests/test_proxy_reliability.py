@@ -422,7 +422,7 @@ async def test_prebyte_fallback_and_no_splicing(monkeypatch):
             raise httpx.ReadError("before first byte")
         audio = Audio(fail=True)
         streams.append(audio)
-        resp = httpx.Response(200, stream=audio)
+        resp = httpx.Response(200, stream=audio, headers={"etag": '"fixture-audio"'})
         chunks = resp.aiter_bytes()
         return resp, None, "mp3", {}, chunks, await anext(chunks)
     monkeypatch.setattr(p, "_open_online_stream", opened)

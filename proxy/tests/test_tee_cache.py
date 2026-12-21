@@ -491,6 +491,8 @@ async def test_stream_track_bounded_range_caching_and_full_fetch_coordination(
     monkeypatch.setitem(p.CONF, "online_sources", "kuwo")
     async def fake_open(request, g, range_header, force_mp3=False, fresh_url=False, **kwargs):
         headers = {"content-type": "audio/mpeg"}
+        if expect_bg_task:
+            headers["etag"] = '"fixture-audio"'
         if content_range:
             headers["content-range"] = content_range
         if content_length:

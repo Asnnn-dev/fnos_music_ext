@@ -573,14 +573,14 @@ def test_stream_track_netease_direct_stream_and_cache(tmp_path, monkeypatch):
         with open(saved_file, "rb") as f:
             assert f.read() == audio_content
 
-        # 续播仍取在线原始表示；不带 Range 的新起播才读已保存文件。
+        # 未提供强版本标识的 CDN 用完整起播副本续播，新起播仍优先读取曲库。
         resp2 = client.get(
             "/music/api/v1/track/stream?guid=online:netease:186016",
             headers={"Range": "bytes=0-9"},
         )
         assert resp2.status_code == 206
         assert resp2.content == audio_content[:10]
-        assert remote_ranges[-1] == "bytes=0-9"
+        assert remote_ranges == [None]
         request_count = len(remote_ranges)
         restarted = client.get("/music/api/v1/track/stream?guid=online:netease:186016")
         assert restarted.status_code == 200 and restarted.content == audio_content
@@ -1027,14 +1027,16 @@ def test_stream_track_netease_range_no_cache_no_coroutine_warning(tmp_path, monk
 
     def direct_stream_handler(request: httpx.Request) -> httpx.Response:
         if "audio.test" in str(request.url):
-            assert request.headers.get("range") == "bytes=100-200"
+            requested = request.headers.get("range")
+            assert requested in ("bytes=0-99", "bytes=100-200")
+            start, end = (0, 99) if requested == "bytes=0-99" else (100, 200)
             return httpx.Response(
                 206,
-                content=range_slice,
+                content=audio_content[start:end + 1],
                 headers={
                     "Content-Type": "audio/flac",
-                    "Content-Range": f"bytes 100-200/{len(audio_content)}",
-                    "Content-Length": str(len(range_slice)),
+                    "Content-Range": f"bytes {start}-{end}/{len(audio_content)}",
+                    "ETag": '"fixture-audio"',
                     "Accept-Ranges": "bytes",
                 },
             )
@@ -1060,6 +1062,11 @@ def test_stream_track_netease_range_no_cache_no_coroutine_warning(tmp_path, monk
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         with TestClient(app) as client:
+            first = client.get(
+                "/music/api/v1/track/stream?guid=online:netease:186016",
+                headers={"Range": "bytes=0-99"},
+            )
+            assert first.status_code == 206 and first.content == audio_content[:100]
             resp = client.get(
                 "/music/api/v1/track/stream?guid=online:netease:186016",
                 headers={"Range": "bytes=100-200"},
@@ -1748,7 +1755,8 @@ async def test_netease_dead_pin_refresh_without_search_cache(monkeypatch):
         fetched.append(str(request.url))
         if "dead" in str(request.url):
             return httpx.Response(404)
-        return httpx.Response(206, content=b"live", headers={"content-type": "audio/flac", "content-range": "bytes 100-103/104"})
+        assert request.headers.get("range") is None
+        return httpx.Response(200, content=b"live", headers={"content-type": "audio/flac"})
 
     real_client = httpx.AsyncClient
     async with real_client(transport=httpx.MockTransport(mb_handler), base_url="http://mb.test") as client:
@@ -1759,7 +1767,7 @@ async def test_netease_dead_pin_refresh_without_search_cache(monkeypatch):
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real_client(transport=httpx.MockTransport(cdn_handler), **kw))
         req = Request({"type": "http", "app": app, "method": "GET", "path": "/music/api/v1/track/stream", "query_string": f"guid={guid}".encode(), "headers": [(b"range", b"bytes=100-103")]})
         response = await p.stream_track(req)
-        assert response.status_code == 206
+        assert response.status_code == 200
         assert b"".join([chunk async for chunk in response.body_iterator]) == b"live"
     assert fetched == ["http://cdn.test/dead.flac", "http://cdn.test/live.flac"]
     assert resolved == [{"quality": "lossless", "fresh": "1"}]

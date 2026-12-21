@@ -461,6 +461,9 @@ def record_online_play(
     if isinstance(previous, dict):
         # A replay may omit metadata. Preserve the earlier values for this exact ID.
         merged = dict(previous)
+        if "audio_spec" in snapshot and snapshot.get("ext") and snapshot.get("file_size"):
+            # A measured representation supersedes any frontend-shaped legacy spec.
+            merged.pop("audioSpec", None)
         for key, value in snapshot.items():
             if value is None or (isinstance(value, str) and not value.strip()):
                 continue

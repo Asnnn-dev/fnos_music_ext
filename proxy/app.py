@@ -51,6 +51,7 @@ except Exception:  # noqa: BLE001
     pass
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 try:  # 飞牛卷本地/远程判定：staged 落盘与远程目录迁移跳过的开关依据
     from .tee_save_mode import is_remote_mount as _is_remote_mount, should_stage as _should_stage
@@ -80,6 +81,7 @@ try:
     from . import playlistsearch
     from . import transcode as tc
     from . import playback_cache as pbc
+    from .flac_tail import trim_verified_trailer
     from . import playback_cache_policy as pbc_policy
     from . import quality_policy as qp
     from .cache_gc import sweep_orphan_lyrics
@@ -114,6 +116,7 @@ except ImportError:  # uvicorn --app-dir proxy
     import playlistsearch  # type: ignore
     import transcode as tc  # type: ignore
     import playback_cache as pbc  # type: ignore
+    from flac_tail import trim_verified_trailer  # type: ignore
     import playback_cache_policy as pbc_policy  # type: ignore
     import quality_policy as qp  # type: ignore
     from cache_gc import sweep_orphan_lyrics  # type: ignore
@@ -5206,6 +5209,9 @@ async def _resolve_netease_url_uncached(client: httpx.AsyncClient, song_id: str,
                                 "type": str(inner.get("type") or ""),
                                 "level": str(inner.get("level") or ""),
                             }
+                            size = str(inner.get("size") or inner.get("file_size") or "")
+                            if re.fullmatch(r"[1-9][0-9]{0,18}", size):
+                                media_meta["file_size"] = int(size)
                             result = {
                                 "url": url,
                                 "ext": str(media_meta["ext"] or inner.get("ext") or "").lower(),
@@ -6791,7 +6797,8 @@ def _official_library_paths() -> set[str]:
         from . import maintenance
     except ImportError:
         import maintenance
-    paths, _token = maintenance._db_paths(sys.modules[__name__])
+    with _musicdb_privileged_read():
+        paths, _token = maintenance._db_paths(sys.modules[__name__])
     return paths
 
 
@@ -7631,6 +7638,7 @@ async def ext_healthz(request: Request):
 @app.get("/music/api/v1/search/track")
 @app.get("/music/api/v1/search/track/{subpath:path}")
 async def search_track(request: Request):
+    search_started = time.monotonic()
     diagnostic = getattr(request.state, "search_diagnostic", {})
     upstream_client = get_upstream_client(request.app)
     musicdl_client = get_musicdl_client(request.app)
@@ -7808,6 +7816,9 @@ async def search_track(request: Request):
                       partial=bool(entry.get("partial")), page=page, size=size)
     merged = merge_online_tracks(upstream_json, selected, page=1, size=size, selected=True)
     diagnostic["online_page"] = max(0, len(ensure_search_list(merged)) - diagnostic["local"])
+    elapsed = time.monotonic() - search_started
+    remaining = float(CONF["search_timeout"]) - elapsed
+    await _prepare_queue_audio(request, ensure_search_list(merged), budget=min(2.0, remaining))
     merged["data"]["total"] = original_total + total_online
     # 预取下一页的在线段：源未取尽且池未填满时后台先取一轮，连续翻页零等待。
     # 网页无参请求不会翻页，跳过预取，避免只为不存在的下一页打上游。
@@ -8621,7 +8632,7 @@ def _tee_finalize(part: str, guid: str, ext: str, info: dict | None, tee_enabled
     返回实际落盘元数据 {"dest","title","artist","album"}（官方绑定按此匹配官方曲库）。
     """
     if str(ext or "").lower() in _LOSSLESS_EXTS and not already_verified:
-        ok, reason = _check_audio_file(part)
+        ok, reason = _check_audio_file(part, repair_tail=ext == "flac")
         if not ok:
             if reason == "decode_error":
                 _lossless_blacklist(guid)
@@ -9888,7 +9899,19 @@ def _lossless_decode_reached_end(stderr: str) -> bool:
     return decoded + _DECODE_TAIL_SLACK_S >= duration
 
 
-def _check_audio_file(path: str) -> tuple[bool, str]:
+def _repair_flac_trailer(path: str, detail: str) -> bool:
+    if "invalid sync code" not in detail or not tc.FFMPEG_BIN:
+        return False
+    try:
+        removed = trim_verified_trailer(path, tc.FFMPEG_BIN, tc.FFPROBE_BIN)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        return False
+    if removed:
+        logger.info("Removed %d trailing bytes after a verified FLAC audio stream", removed)
+    return bool(removed)
+
+
+def _check_audio_file(path: str, *, repair_tail: bool = False) -> tuple[bool, str]:
     """完整音频文件的音轨解码校验。
 
     使用 -map 0:a:0 -vn -sn -dn -xerror 全量解码首个音轨。
@@ -9908,8 +9931,14 @@ def _check_audio_file(path: str) -> tuple[bool, str]:
             ],
             capture_output=True, text=True, timeout=300,
         )
-        if r.returncode == 0 or _lossless_decode_reached_end(r.stderr or ""):
+        if r.returncode == 0:
             return True, "ok"
+        detail = r.stderr or ""
+        if _lossless_decode_reached_end(detail):
+            if not repair_tail:
+                return True, "ok"
+            if _repair_flac_trailer(path, detail):
+                return True, "ok"
         err_snippet = (r.stderr or "").strip().replace("\n", " ")[:200]
         logger.warning("audio decode check error (rc=%d): %s", r.returncode, err_snippet)
         return False, "decode_error"
@@ -10267,6 +10296,10 @@ async def _direct_redirect_response(request: Request, guid: str) -> Response | N
         generation=generation, expiry_source=binding.target.expiry_source,
         background_save=background_save,
     )
+    if request.method == "GET":
+        _remember_played_audio(request, guid, {
+            "ext": binding.target.ext, "file_size": binding.target.file_size,
+        })
     return RedirectResponse(
         binding.target.url,
         status_code=302,
@@ -10433,11 +10466,11 @@ async def _full_fetch_download(guid: str, cred_headers: dict, force_mp3: bool = 
         info = await _info_for_background_save(fake_request, guid, info)
         ext = ext or (info or {}).get("ext") or "mp3"
         if ext in _LOSSLESS_EXTS:
-            ok, reason = await asyncio.to_thread(_check_audio_file, part)
+            ok, reason = await asyncio.to_thread(_check_audio_file, part, repair_tail=ext == "flac")
             if not ok and reason in ("timeout", "exec_error"):
                 # 瞬时负载/fork 失败不代表流损坏：后台任务无等待方，稍候重验一次
                 await asyncio.sleep(5)
-                ok, reason = await asyncio.to_thread(_check_audio_file, part)
+                ok, reason = await asyncio.to_thread(_check_audio_file, part, repair_tail=ext == "flac")
             if not ok:
                 if reason == "decode_error":
                     _lossless_blacklist(guid)
@@ -11564,30 +11597,111 @@ async def _maybe_retry_official_binds(request: Request, user_guid: str,
 class _OnlinePlayback(NamedTuple):
     total: int | None
     etag: str | None
+    resource: str | None = None
 
 
-_ONLINE_PLAYBACK_TTL_S = 300.0
+class _CachedPlayback(NamedTuple):
+    path: str
+    fingerprint: tuple[int, int, int, int, int]
+    digest: str | None = None
+    source: _OnlinePlayback | None = None
+
+
+class _LocalPlayback(NamedTuple):
+    file: _CachedPlayback
+    cue: Any
+
+
+_Playback = _OnlinePlayback | _CachedPlayback | _LocalPlayback
+_ONLINE_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
+_ONLINE_SNAPSHOT_TIMEOUT_S = 45.0
+_ONLINE_SNAPSHOT_SLOTS = 4
+_ONLINE_SNAPSHOT_QUEUE_TIMEOUT_S = 50.0
+_ONLINE_SNAPSHOT_LIMITERS = weakref.WeakKeyDictionary()
+_PLAYED_AUDIO_TTL_S = 300.0
 _ONLINE_PLAYBACK_MAX = 512
-_ONLINE_PLAYBACK: OrderedDict[str, tuple[float, _OnlinePlayback]] = OrderedDict()
+_PLAYBACK_VERSIONS_MAX = 3
 
 
-def _online_playback_key(request: Request, guid: str) -> str:
+class _PlaybackVersions:
+    def __init__(self):
+        self.versions: dict[str, _Playback] = {}
+        self.conflicted = False
+
+
+_ONLINE_PLAYBACK: OrderedDict[str, _PlaybackVersions] = OrderedDict()
+
+
+def _playback_player_key(request: Request) -> str:
+    # The app login follows the player across Wi-Fi and mobile data. Gateway
+    # cookies can change on reconnect; unauthenticated peers stay isolated.
+    authorization = request.headers.get("authorization", "")
+    music_token = request.cookies.get("music-token", "")
+    if authorization or music_token:
+        scope = _representation_key("login", authorization, music_token)
+    else:
+        peer = request.client.host if request.client else ""
+        scope = _representation_key("peer", _credential_scope(request), peer)
     return _representation_key(
-        _credential_scope(request), request.client.host if request.client else "",
-        request.headers.get("user-agent", ""), guid, request.query_params.get("_ext_hls_stub") == "1",
+        scope, request.headers.get("user-agent", ""),
+        request.query_params.get("_ext_hls_stub") == "1",
     )
 
 
-def _active_online_playback(key: str) -> _OnlinePlayback | None:
-    entry = _ONLINE_PLAYBACK.pop(key, None)
-    now = time.monotonic()
-    if entry is None or entry[0] <= now:
-        return None
-    _ONLINE_PLAYBACK[key] = (now + _ONLINE_PLAYBACK_TTL_S, entry[1])
-    return entry[1]
+def _online_playback_key(request: Request, guid: str) -> str:
+    return _representation_key(_playback_player_key(request), guid)
 
 
-def _online_content_range(response: httpx.Response) -> tuple[int, int, int | None] | None:
+def _playback_etag(entry: _Playback) -> str:
+    if isinstance(entry, _CachedPlayback) and entry.digest:
+        version = _representation_key(entry.digest, os.path.splitext(entry.path)[1])
+    else:
+        version = _representation_key(type(entry).__name__, entry)
+    return f'"fnmusic-{version}"'
+
+
+def _lookup_playback(key: str, validator: str) -> tuple[_Playback | None, bool]:
+    versions = _ONLINE_PLAYBACK.get(key)
+    if versions is None:
+        return None, bool(validator)
+    _ONLINE_PLAYBACK.move_to_end(key)
+    if validator and validator in versions.versions:
+        return versions.versions[validator], False
+    latest = next(reversed(versions.versions.values()))
+    # With two representations under a shared login, an unqualified offset
+    # cannot identify which file the player received.
+    return latest, bool(validator) or versions.conflicted
+
+
+def _remember_playback(key: str, entry: _Playback, rolling_rel: str | None = None) -> str:
+    tag = _playback_etag(entry)
+    versions = _ONLINE_PLAYBACK.get(key)
+    if versions is None:
+        versions = _PlaybackVersions()
+        _ONLINE_PLAYBACK[key] = versions
+    if versions.versions and tag not in versions.versions:
+        versions.conflicted = True
+    versions.versions.pop(tag, None)
+    versions.versions[tag] = entry
+    if rolling_rel is not None:
+        pbc.retain_for_resume(key, tag, rolling_rel)
+    while len(versions.versions) > _PLAYBACK_VERSIONS_MAX:
+        stale = next(iter(versions.versions))
+        versions.versions.pop(stale)
+        pbc.release_resume(key, stale)
+    _ONLINE_PLAYBACK.move_to_end(key)
+    while len(_ONLINE_PLAYBACK) > _ONLINE_PLAYBACK_MAX:
+        stale_key, stale_versions = _ONLINE_PLAYBACK.popitem(last=False)
+        for stale in stale_versions.versions:
+            pbc.release_resume(stale_key, stale)
+    return tag
+
+
+def _tiny_playback_probe(range_header: str | None) -> bool:
+    return bool(re.fullmatch(r"bytes\s*=\s*0-[01]", (range_header or "").strip(), re.I))
+
+
+def _online_content_range(response: httpx.Response | Response) -> tuple[int, int, int | None] | None:
     match = re.fullmatch(r"bytes\s+([0-9]{1,19})-([0-9]{1,19})/([0-9]{1,19}|\*)",
                          response.headers.get("content-range", "").strip(), re.I)
     if response.status_code != 206 or match is None:
@@ -11602,21 +11716,24 @@ def _online_content_range(response: httpx.Response) -> tuple[int, int, int | Non
     return start, end, total
 
 
-def _online_playback_identity(response: httpx.Response) -> _OnlinePlayback:
+def _online_playback_identity(response: httpx.Response | Response) -> _OnlinePlayback:
     length = response.headers.get("content-length", "")
     content_range = _online_content_range(response)
     total = content_range[2] if content_range else None
     if response.status_code == 200 and re.fullmatch(r"[0-9]{1,19}", length):
         total = int(length)
     etag = response.headers.get("etag", "").strip()
-    return _OnlinePlayback(total, _representation_key(etag) if re.fullmatch(r'"[^"]*"', etag) else None)
-
-
-def _remember_online_playback(key: str, response: httpx.Response) -> None:
-    _ONLINE_PLAYBACK.pop(key, None)
-    _ONLINE_PLAYBACK[key] = (time.monotonic() + _ONLINE_PLAYBACK_TTL_S, _online_playback_identity(response))
-    while len(_ONLINE_PLAYBACK) > _ONLINE_PLAYBACK_MAX:
-        _ONLINE_PLAYBACK.popitem(last=False)
+    resource = None
+    try:
+        url = response.request.url
+    except RuntimeError:
+        pass
+    else:
+        # CDN signatures can rotate in the query string; strong validators
+        # are only compared for the same origin and media path.
+        resource = _representation_key(url.scheme, url.netloc, url.raw_path.split(b"?", 1)[0])
+    return _OnlinePlayback(total, _representation_key(etag) if re.fullmatch(r'"[^"]*"', etag) else None,
+                           resource)
 
 
 def _matches_online_playback(response: httpx.Response, range_header: str | None,
@@ -11625,6 +11742,8 @@ def _matches_online_playback(response: httpx.Response, range_header: str | None,
     if playback.total is not None and playback.total != current.total:
         return False
     if playback.etag is not None and playback.etag != current.etag:
+        return False
+    if playback.resource is not None and playback.resource != current.resource:
         return False
     if range_header is None:
         return _stream_cache_eligibility(response)[0]
@@ -11638,6 +11757,237 @@ def _matches_online_playback(response: httpx.Response, range_header: str | None,
     # 没有总长时不能证明较短的响应已到文件末尾；有明确终点就要求完全匹配。
     return bool(requested[1] and start == int(requested[1])
                 and (not requested[2] or end == int(requested[2])))
+
+
+def _file_playback_identity(path: str, st: os.stat_result, digest: str | None = None,
+                            source: _OnlinePlayback | None = None) -> _CachedPlayback:
+    return _CachedPlayback(path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
+                           digest, source)
+
+
+def _resume_snapshot_name(guid: str, ext: str) -> str:
+    return f"{cache_safe_guid(guid)}.resume-{uuid4().hex}.{ext}"
+
+
+def _serve_cached_playback(request: Request, guid: str, path: str, range_header: str | None,
+                           *, previous: _CachedPlayback | None = None,
+                           snapshot_digest: str | None = None,
+                           snapshot_source: _OnlinePlayback | None = None) -> Response | None:
+    is_head = request.method == "HEAD"
+    root = CONF["cache_dir"]
+    rel = os.path.basename(path)
+    snapshot = snapshot_digest is not None or (
+        os.path.abspath(os.path.dirname(path)) == os.path.abspath(root)
+        and rel.startswith(f"{cache_safe_guid(guid)}.resume-")
+    )
+    keep_version = (not is_head and (snapshot or not _tiny_playback_probe(range_header))
+                    and request.query_params.get("_ext_hls_stub") != "1")
+    rolling = (snapshot or _is_rolling_cache_stem(path, guid)) and not os.path.islink(path)
+    # An offset cannot survive replacement. A request starting at byte zero
+    # can safely go through normal selection and bind the newly available file.
+    unavailable = None if previous is not None and not _nonzero_range(range_header) else (
+        _direct_error(409, "range_identity_unavailable"))
+    if previous is not None and not _playback_cache_allowed(guid, path):
+        return unavailable
+    # Protect the open before publishing the resume binding. A failed open
+    # must leave the player's previously paused file protected.
+    release_open = pbc.pin(rel) if rolling and not is_head else None
+    fp = None
+    response_owns_file = False
+    try:
+        try:
+            fp = open(path, "rb")
+        except OSError:
+            return unavailable
+        st = os.fstat(fp.fileno())
+        identity = _file_playback_identity(path, st, previous.digest if previous else snapshot_digest,
+                                           previous.source if previous else snapshot_source)
+        if previous is not None and identity != previous:
+            return unavailable
+        rng = parse_http_range(range_header, st.st_size)
+        if (previous is not None or snapshot) and range_header and rng is None:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{st.st_size}"})
+        if rng:
+            fp.seek(rng[0])
+        ext = os.path.splitext(path)[1].lstrip(".") or "mp3"
+        response = serve_file_with_range(
+            path, range_header, media_type_for_ext(ext), delivery_kind="cached",
+            delivery_guid=guid, opened_file=fp, response_size=st.st_size,
+        )
+        response.headers["ETag"] = _playback_etag(identity)
+        if is_head:
+            return Response(status_code=response.status_code, headers=dict(response.headers))
+        response.background = BackgroundTask(fp.close)
+        if rolling:
+            response = pbc.protect_response(response, root, rel, release=release_open)
+        if keep_version and previous is None:
+            _remember_playback(_online_playback_key(request, guid), identity, rel if rolling else None)
+        _remember_played_audio(request, guid, {"ext": ext, "file_size": st.st_size})
+        response_owns_file = True
+        release_open = None
+        return response
+    finally:
+        if release_open is not None:
+            release_open()
+        if fp is not None and not response_owns_file:
+            fp.close()
+
+
+async def _close_online_response(response: httpx.Response, client: httpx.AsyncClient | None) -> None:
+    with anyio.CancelScope(shield=True):
+        try:
+            await response.aclose()
+        finally:
+            if client:
+                await client.aclose()
+
+
+def _deliver_online(request: Request, guid: str, range_header: str | None,
+                    resp: httpx.Response, client: httpx.AsyncClient | None,
+                    ext: str, info: dict | None, chunks, first: bytes) -> Response:
+    if not should_cache(range_header) and not _stream_cache_eligibility(resp)[0]:
+        _register_full_fetch(request, guid)
+    localmatch.clear_served(guid)
+    return stream_tee_response(
+        resp, guid, range_header,
+        coro_factory=lambda: _online_info(request, guid, include_lyric=bool(CONF.get("lyric_auto_dl"))),
+        client_to_close=client, resolved_ext=ext, pre_info=info, chunks=chunks, first_chunk=first,
+        scan_headers_factory=lambda: copy_incoming_headers(request),
+        post_finalize=lambda meta: _auto_lyric_after_finalize(request, guid, meta),
+        retained_factory=lambda: _retained_track(request, guid)[0] or _online_meta_get(guid),
+    )
+
+
+class _SnapshotBody(httpx.AsyncByteStream):
+    def __init__(self, response: StreamingResponse):
+        self.response = response
+
+    async def __aiter__(self):
+        async for chunk in self.response.body_iterator:
+            yield chunk
+
+    async def aclose(self):
+        try:
+            await self.response.body_iterator.aclose()
+        finally:
+            await self.response.background()
+
+
+def _normalizes_online_flac(ext: str | None) -> bool:
+    return ext == "flac" and bool(tc.FFMPEG_BIN)
+
+
+async def _serve_online_snapshot(request: Request, guid: str, range_header: str | None,
+                                 opened) -> Response:
+    """Pin one complete upstream response before serving any of its byte ranges."""
+    resp, client, ext, info, chunks, first = opened
+    playback_key = _online_playback_key(request, guid)
+    existing, _ = _lookup_playback(playback_key, "")
+    incoming_identity = _online_playback_identity(resp)
+    if (isinstance(existing, _CachedPlayback) and incoming_identity.etag is not None
+            and existing.source == incoming_identity):
+        cached = _serve_cached_playback(request, guid, existing.path, range_header, previous=existing)
+        if cached is not None:
+            await _close_online_response(resp, client)
+            return cached
+    loop = asyncio.get_running_loop()
+    limiter = _ONLINE_SNAPSHOT_LIMITERS.get(loop)
+    if limiter is None:
+        limiter = asyncio.Semaphore(_ONLINE_SNAPSHOT_SLOTS)
+        _ONLINE_SNAPSHOT_LIMITERS[loop] = limiter
+    delivery_range = None if resp.status_code == 200 else range_header
+    acquired = False
+    part = None
+    try:
+        if limiter.locked():
+            # Queued prefetches must not hold open upstream sockets.
+            await _close_online_response(resp, client)
+            resp = client = None
+        with anyio.move_on_after(_ONLINE_SNAPSHOT_QUEUE_TIMEOUT_S):
+            await limiter.acquire()
+            acquired = True
+        if not acquired:
+            return _direct_error(503, "range_snapshot_busy")
+        with anyio.fail_after(_ONLINE_SNAPSHOT_TIMEOUT_S):
+            full, expected = _stream_cache_eligibility(resp)
+            if not full:
+                if resp is not None:
+                    await _close_online_response(resp, client)
+                    resp = client = None
+                complete = await _open_online_stream(request, guid, None)
+                if not complete:
+                    return _direct_error(502, "range_snapshot_unavailable")
+                resp, client, ext, info, chunks, first = complete
+                full, expected = _stream_cache_eligibility(resp)
+            if not full or (expected is not None and not 0 < expected <= _ONLINE_SNAPSHOT_MAX_BYTES):
+                return _direct_error(502, "range_snapshot_unavailable")
+
+            root = CONF["cache_dir"]
+            os.makedirs(root, exist_ok=True)
+            ext = ext if ext in CACHE_EXTS else ext_from_content_type(resp.headers.get("content-type", ""))
+            ext = ext if ext in CACHE_EXTS else "mp3"
+            path = os.path.join(root, _resume_snapshot_name(guid, ext))
+            written = len(first)
+            digest = hashlib.sha256(first)
+            with tempfile.NamedTemporaryFile(dir=root, prefix=f"{cache_safe_guid(guid)}.",
+                                             suffix=".part", delete=False) as fp:
+                part = fp.name
+                fp.write(first)
+                async for chunk in (chunks if chunks is not None else resp.aiter_bytes()):
+                    written += len(chunk)
+                    if written > _ONLINE_SNAPSHOT_MAX_BYTES or (expected is not None and written > expected):
+                        return _direct_error(502, "range_snapshot_unavailable")
+                    digest.update(chunk)
+                    fp.write(chunk)
+            if not written or (expected is not None and expected != written):
+                return _direct_error(502, "range_snapshot_unavailable")
+            if _normalizes_online_flac(ext):
+                verified, reason = await _dl_check_audio_file(part, repair_tail=True)
+                if not verified:
+                    if reason == "decode_error":
+                        _lossless_blacklist(guid)
+                    return _direct_error(502, "original_audio_validation_failed")
+                verified_size = os.path.getsize(part)
+                if verified_size != written:
+                    # Publish the identity and lengths of the validated audio,
+                    # rather than the source response with its discarded tail.
+                    def verified_digest():
+                        with open(part, "rb") as file:
+                            return hashlib.file_digest(file, "sha256")
+
+                    digest = await asyncio.to_thread(verified_digest)
+                    written = verified_size
+
+            release_publish = pbc.pin(os.path.basename(path))
+            try:
+                os.replace(part, path)
+                part = None
+                pbc.publish_rolling(root, path)
+                response = _serve_cached_playback(request, guid, path, delivery_range,
+                                                  snapshot_digest=digest.hexdigest(),
+                                                  snapshot_source=_online_playback_identity(resp))
+            finally:
+                release_publish()
+            if response is not None and response.status_code < 400:
+                _remember_played_audio(request, guid, {
+                    "ext": ext, "file_size": written, "duration_s": (info or {}).get("duration_s"),
+                })
+                snapshot_response = httpx.Response(response.status_code, headers=response.headers,
+                                                   stream=_SnapshotBody(response))
+                delivered = _deliver_online(request, guid, range_header, snapshot_response, None, ext, info, None, b"")
+                delivered.headers["ETag"] = response.headers["ETag"]
+                return delivered
+            return response or _direct_error(502, "range_snapshot_unavailable")
+    except (OSError, httpx.HTTPError, TimeoutError):
+        logger.warning("Unable to stage a complete playback rendition for %s", guid)
+        return _direct_error(502, "range_snapshot_unavailable")
+    finally:
+        if acquired:
+            limiter.release()
+        if part is not None:
+            _remove_quiet(part)
+        if resp is not None:
+            await _close_online_response(resp, client)
 
 
 async def _stream_head_response(request: Request, guid: str, cached: str | None, range_header: str | None,
@@ -11667,8 +12017,14 @@ async def _stream_head_response(request: Request, guid: str, cached: str | None,
         finally:
             if owned:
                 await owned.aclose()
-    if online_playback is not None and not _matches_online_playback(resp, range_header, online_playback):
-        return _direct_error(409, "range_identity_unavailable")
+    if online_playback is not None:
+        if not _matches_online_playback(resp, range_header, online_playback):
+            return _direct_error(409, "range_identity_unavailable")
+        headers["ETag"] = _playback_etag(online_playback)
+    elif _normalizes_online_flac(ext) and request.query_params.get("_ext_hls_stub") != "1":
+        # A cold stream's upstream size can still include an invalid trailer.
+        headers.pop("content-length", None)
+        headers.pop("content-range", None)
     if ext:
         headers["content-type"] = media_type_for_ext(ext)
     length = headers.get("content-length", "")
@@ -11821,7 +12177,9 @@ def _sanitize_stale_local_range(guid: str, range_header: str | None) -> "str | N
     return range_header
 
 
-async def _serve_local_stream(guid: str, match: dict, range_header: str | None) -> "Response | None":
+async def _serve_local_stream(guid: str, match: dict, range_header: str | None,
+                              *, request: Request | None = None,
+                              previous: _LocalPlayback | None = None) -> Response | None:
     """直接播放：打开、定位、首块读取完成后才提交响应；失败当场记故障回在线。"""
     path = str(match.get("path") or "")
     clip = match.get("cue_slice")
@@ -11832,31 +12190,36 @@ async def _serve_local_stream(guid: str, match: dict, range_header: str | None) 
     def preflight():
         fp = clip.open() if clip else open(path, "rb")
         try:
-            stat = os.fstat(fp.fileno())
-            if (stat.st_size, stat.st_mtime) != (match["size"], match["mtime"]):
+            st = os.fstat(fp.fileno())
+            if (st.st_size, st.st_mtime) != (match["size"], match["mtime"]):
                 raise OSError("file changed")
-            size = clip.size if clip else stat.st_size
-            rng = parse_http_range(range_header, size)
+            identity = _LocalPlayback(_file_playback_identity(path, st), clip)
+            effective_range = None if previous is not None and identity != previous else range_header
+            size = clip.size if clip else st.st_size
+            rng = parse_http_range(effective_range, size)
             start, end = rng if rng else (0, size - 1)
             fp.seek(start)
             first = fp.read(min(64 * 1024, end - start + 1))
             if not first:
                 raise OSError("no first chunk")
-            return fp, first
+            return fp, first, identity, effective_range
         except BaseException:
             fp.close()
             raise
 
     try:
-        fp, first = preflight()
+        fp, first, identity, range_header = preflight()
     except Exception as e:  # noqa: BLE001
         localmatch.record_fault(guid, match, f"preflight: {type(e).__name__}")
         fn_diag(logger, "local_first_fault", guid=guid, reason="preflight")
         return None
+    if request is not None and previous != identity and not _tiny_playback_probe(range_header):
+        _remember_playback(_online_playback_key(request, guid), identity)
     localmatch.mark_served(guid, match)
     fn_diag(logger, "local_first_serve", guid=guid, bytes=int(match.get("size") or 0))
     return serve_file_with_range(
         path, range_header, media_type_for_ext(str(match.get("ext") or "mp3")),
+        extra_headers={"ETag": _playback_etag(identity)},
         delivery_kind="local", delivery_guid=guid,
         error_hook=lambda: localmatch.record_fault(guid, match, "mid-read"),
         opened_file=fp, first_chunk=first, response_size=clip.size if clip else None,
@@ -11948,39 +12311,67 @@ async def stream_track(request: Request, subpath: str = ""):
         return await forward_to_upstream(request, get_upstream_client(request.app))
     range_header = request.headers.get("range")
     playback_key = _online_playback_key(request, guid)
-    online_playback = (
-        _active_online_playback(playback_key) if range_header is not None or request.method == "HEAD" else None
-    )
-    # 被「允许 HTTP」改走 NAS 中转的续传按「直连关闭」处理：不查直链绑定，也不因缺少
-    # 续传记录返回 409，长时间暂停后的拖动进度与直连关闭时一致。
+    playback = None
+    restart_from_zero = False
+    if range_header is not None or request.method == "HEAD":
+        validator = request.headers.get("if-range", "") if range_header else ""
+        playback, cannot_resume = _lookup_playback(playback_key, validator)
+        if (cannot_resume and _nonzero_range(range_header)
+                and request.query_params.get("_ext_hls_stub") != "1"):
+            range_header = None
+            restart_from_zero = True
+    if isinstance(playback, _CachedPlayback):
+        cached_response = _serve_cached_playback(request, guid, playback.path, range_header,
+                                                 previous=playback)
+        if cached_response is not None:
+            return cached_response
+        playback = None
+    online_playback = playback if isinstance(playback, _OnlinePlayback) else None
+    local_playback = playback if isinstance(playback, _LocalPlayback) else None
+    hls = request.query_params.get("_ext_hls_stub") == "1"
+    # 被「允许 HTTP」改走 NAS 中转的客户端不重新解析直链。续播身份丢失时，
+    # 同普通中转一样，用完整响应重新起播。
     policy_relay_range = (
         online_playback is None and _nonzero_range(range_header)
         and request.query_params.get("_ext_hls_stub") != "1"
         and _direct_policy_relayed(_direct_scope(request), guid))
-    if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+    if (playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
             and not policy_relay_range
             and _DIRECT_TARGET_BINDINGS.known(_direct_scope(request), guid)):
         return await _direct_redirect_response(request, guid)
     source = source_from_online_guid(guid)
     provider = source if source in ("netease", "lx") else "musicdl"
-    if (online_playback is None and _nonzero_range(range_header) and request.query_params.get("_ext_hls_stub") != "1"
+    if (playback is None and _nonzero_range(range_header) and not hls
             and not policy_relay_range
             and CONF.get(_DIRECT_PLAY_CONF_KEYS[provider])
             and not _DIRECT_FILE_BINDINGS.matches(_direct_scope(request), guid)):
         return _direct_error(409, "range_identity_unavailable")
+    if playback is None and not hls and _nonzero_range(range_header):
+        # After restart or eviction there is no proof that the client's byte
+        # offset belongs to the selected file. A complete 200 restarts at zero.
+        range_header = None
     if request.method == "HEAD":
         if online_playback is not None:
             return await _stream_head_response(request, guid, None, range_header, online_playback)
         local_head = await resolve_local_play(request, guid)
         if local_head is not None:
-            guarded = _direct_file_response_guard(request, guid, local_head["path"])
+            if local_playback is not None:
+                path = local_head["path"]
+                try:
+                    current = _LocalPlayback(_file_playback_identity(path, os.stat(path)),
+                                             local_head.get("cue_slice"))
+                except OSError:
+                    current = None
+                if current != local_playback:
+                    range_header = None
+            guarded = _direct_file_response_guard(request, guid, local_head["path"]) if local_playback is None else None
             if guarded is not None:
                 return guarded
             head = _local_head_response(guid, local_head, range_header)
             if head is not None:
                 fn_diag(logger, "direct_bypassed", guid=guid, reason="local_hit")
                 return head
-        range_header = _sanitize_stale_local_range(guid, range_header)
+        range_header = None if local_playback is not None else _sanitize_stale_local_range(guid, range_header)
         cached = find_cache_file(guid, playback=True)
         if cached:
             guarded = _direct_file_response_guard(request, guid, cached)
@@ -11988,7 +12379,7 @@ async def stream_track(request: Request, subpath: str = ""):
                 return guarded
             fn_diag(logger, "direct_bypassed", guid=guid, reason="cache_hit")
             return await _stream_head_response(request, guid, cached, range_header)
-        if not policy_relay_range:
+        if not policy_relay_range and not restart_from_zero:
             direct = await _direct_redirect_response(request, guid)
             if direct is not None:
                 return direct
@@ -11997,18 +12388,20 @@ async def stream_track(request: Request, subpath: str = ""):
     # Active online requests must keep their byte layout after a library file appears.
     local = await resolve_local_play(request, guid) if online_playback is None else None
     if local is not None:
-        guarded = _direct_file_response_guard(request, guid, local["path"])
+        guarded = _direct_file_response_guard(request, guid, local["path"]) if local_playback is None else None
         if guarded is not None:
             return guarded
-        local_resp = await _serve_local_stream(guid, local, range_header)
+        local_resp = await _serve_local_stream(guid, local, range_header, request=request, previous=local_playback)
         if local_resp is not None:
-            _ONLINE_PLAYBACK.pop(playback_key, None)
             fn_diag(logger, "direct_bypassed", guid=guid, reason="local_hit")
+            _remember_played_audio(request, guid, {
+                **local, "file_size": local["cue_slice"].size if local.get("cue_slice") else local.get("size"),
+            })
             return local_resp
     # 本地起播失败或因故障跳过：客户端续拉偏移可能指向本地布局，不能套到在线文件上
     cached = None
     if online_playback is None:
-        range_header = _sanitize_stale_local_range(guid, range_header)
+        range_header = None if local_playback is not None else _sanitize_stale_local_range(guid, range_header)
         cached = find_cache_file(guid, playback=True)
     log_stream_probe(request.method, guid, range_header, bool(cached))
     if cached:
@@ -12027,24 +12420,21 @@ async def stream_track(request: Request, subpath: str = ""):
             promote_headers = copy_incoming_headers(request)
             promote_retained, _promote_entry = _retained_track(request, guid)
             asyncio.create_task(_promote_deferred_cache(promote_headers, guid, cached, promote_retained))
-        ext = os.path.splitext(cached)[1].lstrip(".") or "mp3"
         localmatch.clear_served(guid)
-        _ONLINE_PLAYBACK.pop(playback_key, None)
-        response = serve_file_with_range(cached, range_header, media_type_for_ext(ext),
-                                         delivery_kind="cached", delivery_guid=guid)
-        if active_cache:
-            response = pbc.protect_response(response, CONF["cache_dir"], os.path.basename(cached))
-        return response
-    if online_playback is None and not policy_relay_range:
+        return _serve_cached_playback(request, guid, cached, range_header)
+    if online_playback is None and not policy_relay_range and not restart_from_zero:
         direct = await _direct_redirect_response(request, guid)
         if direct is not None:
-            if direct.status_code == 302:
-                _ONLINE_PLAYBACK.pop(playback_key, None)
+            if direct.status_code == 302 and not _tiny_playback_probe(range_header):
+                previous = _ONLINE_PLAYBACK.get(playback_key)
+                if previous is not None:
+                    previous.conflicted = True
             return direct
     item, entry = _retained_track(request, guid)
     candidates = [guid]
     # Byte offsets are encoding-specific: do not cross sources on seek/probe.
     if (online_playback is None and should_cache(range_header) and item
+            and not _nonzero_range(request.headers.get("range"))
             and request.query_params.get("_ext_rendition") != "1"):
         candidates += [online_guid_from_item(x) for x in ordered_stream_alternatives(item)]
     deadline = asyncio.get_running_loop().time() + (
@@ -12116,30 +12506,33 @@ async def stream_track(request: Request, subpath: str = ""):
                     target = request.url.include_query_params(guid=candidate, _ext_rendition="1")
                     location = target.path + (f"?{target.query}" if target.query else "")
                     return RedirectResponse(location, status_code=307, headers={"Cache-Control": "no-store"})
-                if online_playback is not None:
-                    if not _matches_online_playback(resp, range_header, online_playback):
-                        with anyio.CancelScope(shield=True):
-                            try:
-                                await resp.aclose()
-                            finally:
-                                if owned:
-                                    await owned.aclose()
+                if online_playback is not None and not _matches_online_playback(resp, range_header, online_playback):
+                    if _nonzero_range(range_header):
+                        await _close_online_response(resp, owned)
                         return _direct_error(409, "range_identity_unavailable")
-                elif not re.fullmatch(r"bytes\s*=\s*0-[01]", (range_header or "").strip(), re.I):
-                    _remember_online_playback(playback_key, resp)
-                # Cache the selected source's bytes under its own GUID, never
-                # splice a failed stream or alias different encodings for seeks.
-                if not should_cache(range_header) and not _stream_cache_eligibility(resp)[0]:
-                    # 定长窗口客户端且当前响应非整轨：本响应过不了 tee 写盘门，注册后台整轨下载兜底
-                    _register_full_fetch(request, candidate)
-                localmatch.clear_served(guid)
-                return stream_tee_response(resp, candidate, range_header,
-                    coro_factory=lambda: _online_info(request, candidate, include_lyric=bool(CONF.get("lyric_auto_dl"))),
-                    client_to_close=owned,
-                    resolved_ext=ext, pre_info=info, chunks=chunks, first_chunk=first,
-                    scan_headers_factory=lambda: copy_incoming_headers(request),
-                    post_finalize=lambda meta: _auto_lyric_after_finalize(request, candidate, meta),
-                    retained_factory=lambda: _retained_track(request, candidate)[0] or _online_meta_get(candidate))
+                    # A source change can safely start a different file from
+                    # zero. Do not pin a response to a different byte offset.
+                    if resp.status_code == 206:
+                        actual_range = _online_content_range(resp)
+                        if actual_range is None or actual_range[0] != 0:
+                            await _close_online_response(resp, owned)
+                            return _direct_error(409, "range_identity_unavailable")
+                    online_playback = None
+                if online_playback is None:
+                    if not hls and _normalizes_online_flac(ext):
+                        return await _serve_online_snapshot(request, guid, range_header, opened)
+                    if not _tiny_playback_probe(range_header):
+                        identity = _online_playback_identity(resp)
+                        if identity.etag is None and not hls:
+                            return await _serve_online_snapshot(request, guid, range_header, opened)
+                        _remember_playback(playback_key, identity)
+                _remember_played_audio(request, candidate, {
+                    "ext": ext, "file_size": _online_playback_identity(resp).total,
+                    "duration_s": (info or {}).get("duration_s"),
+                })
+                delivered = _deliver_online(request, candidate, range_header, resp, owned, ext, info, chunks, first)
+                delivered.headers["ETag"] = _playback_etag(online_playback or _online_playback_identity(resp))
+                return delivered
             if attempt or deadline - asyncio.get_running_loop().time() <= 3:
                 break
             if source_from_online_guid(candidate) == "netease":
@@ -12609,7 +13002,7 @@ def _dl_media_ext(prefix: bytes, fallback: str) -> str:
     return fallback
 
 
-async def _dl_check_audio_file(path: str) -> tuple[bool, str]:
+async def _dl_check_audio_file(path: str, *, repair_tail: bool = False) -> tuple[bool, str]:
     """下载完整解码使用可取消子进程；保留尾部同步错误兼容规则。"""
     if not tc.FFMPEG_BIN:
         return True, "no_ffmpeg"
@@ -12623,8 +13016,13 @@ async def _dl_check_audio_file(path: str) -> tuple[bool, str]:
         _stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=300.0)
         finished = True
         detail = (stderr or b"").decode("utf-8", errors="replace")
-        if process.returncode == 0 or _lossless_decode_reached_end(detail):
+        if process.returncode == 0:
             return True, "ok"
+        if _lossless_decode_reached_end(detail):
+            if not repair_tail:
+                return True, "ok"
+            if await anyio.to_thread.run_sync(_repair_flac_trailer, path, detail):
+                return True, "ok"
         return False, "decode_error"
     except TimeoutError:
         return False, "timeout"
@@ -12744,7 +13142,7 @@ async def _dl_produce(task: dict, cred_headers: dict) -> None:
         )
         if source_ext in _LOSSLESS_EXTS:
             # 校验仍完整解码；取消任务时直接回收 ffmpeg，不遗留不可取消线程。
-            valid, _reason = await _dl_check_audio_file(source_part)
+            valid, _reason = await _dl_check_audio_file(source_part, repair_tail=source_ext == "flac")
             if not valid:
                 raise RuntimeError("download decode validation failed")
         os.replace(source_part, source_path)
@@ -13143,6 +13541,205 @@ async def _fill_playback_track_tags(request: Request, guid: str, data: dict) -> 
         fill(snapshot)
 
 
+def _cached_audio_description(guid: str, verified: _CachedPlayback | None = None) -> dict | None:
+    path = find_cache_file(guid, playback=True)
+    if not path and verified is not None and _playback_cache_allowed(guid, verified.path):
+        path = verified.path
+    if not path:
+        return None
+    expected = verified if verified is not None and verified.path == path else None
+    try:
+        with open(path, "rb") as audio:
+            file_stat = os.fstat(audio.fileno())
+            if expected is not None and _file_playback_identity(
+                    path, file_stat, expected.digest, expected.source) != expected:
+                return None
+            extension = _sniff_audio_ext(audio.read(64)) or Path(path).suffix.lstrip(".")
+    except OSError:
+        return None
+    spec = localmatch.probe_audio({
+        "path": path, "size": file_stat.st_size, "mtime": file_stat.st_mtime,
+    })
+    if spec is None:
+        return None
+    return {"ext": extension, "file_size": file_stat.st_size, **spec}
+
+
+async def _local_playback_media(request: Request, guid: str) -> dict | None:
+    local = await resolve_local_play(request, guid)
+    if local is None:
+        playback, conflicted = _lookup_playback(_online_playback_key(request, guid), "")
+        verified = playback if (
+            isinstance(playback, _CachedPlayback) and playback.digest and not conflicted
+            and _normalizes_online_flac(Path(playback.path).suffix.lstrip("."))
+        ) else None
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_cached_audio_description, guid, verified),
+                localmatch.PROBE_TIMEOUT_S,
+            )
+        except TimeoutError:
+            return None
+    return {
+        "duration_s": float(local.get("duration_s") or 0),
+        "ext": str(local.get("ext") or "mp3"),
+        "file_size": local["cue_slice"].size if local.get("cue_slice") else int(local.get("size") or 0),
+        "audio_spec": local.get("audio_spec") or {},
+        "meta": local.get("meta") or {},
+    }
+
+
+def _relay_playback_spec(media: dict | None) -> dict | None:
+    if not media or not _normalizes_online_flac(media.get("ext")):
+        return media
+    # The validated output may be shorter than the CDN's raw FLAC response.
+    # A successful media response supplies the exact length after repair.
+    spec = {**media, "file_size": 0}
+    for key in ("audio_spec", "audioSpec"):
+        if isinstance(spec.get(key), dict):
+            spec[key] = {**spec[key], "size": 0}
+    return spec
+
+
+async def _select_online_playback_media(request: Request, guid: str, meta: dict | None) -> dict | None:
+    if not _source_enabled(guid):
+        return None
+    source = source_from_online_guid(guid)
+    provider = source if source in ("netease", "lx") else "musicdl"
+    binding = _DIRECT_TARGET_BINDINGS.get(_direct_scope(request), guid)
+    if (binding and CONF.get(_DIRECT_PLAY_CONF_KEYS[provider])
+            and binding.generation == _DIRECT_PLAY_GENERATIONS[provider]):
+        return {"ext": binding.target.ext, "file_size": binding.target.file_size}
+    if source == "netease":
+        song_id = song_id_from_online_guid(guid).split(":")[-1]
+        max_quality = "exhigh" if _lossless_is_blacklisted(guid) else None
+        url = await resolve_netease_url(get_netease_client(request.app), song_id, max_quality=max_quality)
+        return _relay_playback_spec(_netease_pin_media(song_id)) if url else None
+    if source == "lx":
+        max_quality = "high" if _lossless_is_blacklisted(guid) else None
+        resolved = await resolve_lx_url_shared(get_lx_client(request.app),
+            song_id_from_online_guid(guid), meta=meta, max_quality=max_quality)
+        return _relay_playback_spec(resolved)
+    if not _lossless_is_blacklisted(guid):
+        return _relay_playback_spec(await _fetch_online_info(request, guid, include_lyric=False))
+    return None
+
+
+# Keep only observed media fields, never source URLs, local paths or catalog defaults.
+_PLAYED_AUDIO: OrderedDict[tuple[str, str], tuple[float, dict]] = OrderedDict()
+
+
+def _remember_played_audio(request: Request, guid: str, media: dict) -> None:
+    fields = _online_media_fields(media)
+    if not fields.get("ext") or not fields.get("file_size"):
+        return
+    if media.get("duration_s"):
+        fields["duration_s"] = media["duration_s"]
+    previous = _played_audio(request, guid)
+    if (previous.get("ext"), previous.get("file_size")) == (fields["ext"], fields["file_size"]):
+        fields = {**previous, **fields}
+    fields.setdefault("audio_spec", {})
+    key = (_credential_scope(request), guid)
+    _PLAYED_AUDIO[key] = time.monotonic() + _PLAYED_AUDIO_TTL_S, fields
+    _PLAYED_AUDIO.move_to_end(key)
+    while len(_PLAYED_AUDIO) > _ONLINE_PLAYBACK_MAX:
+        _PLAYED_AUDIO.popitem(last=False)
+
+
+def _played_audio(request: Request, guid: str) -> dict:
+    key = (_credential_scope(request), guid)
+    item = _PLAYED_AUDIO.get(key)
+    if item is None:
+        return {}
+    if item[0] <= time.monotonic():
+        _PLAYED_AUDIO.pop(key, None)
+        return {}
+    return item[1]
+
+
+def _clear_unverified_audio(track: dict) -> None:
+    """Keep the track addressable while its playback representation is unknown."""
+    spec = track.get("audioSpec")
+    if isinstance(spec, dict):
+        track["audioSpec"] = {
+            "path": os.path.splitext(str(spec.get("path") or ""))[0],
+            "format": "", "codec": "", "container": "",
+            "duration": track.get("duration") or 0, "size": 0,
+        }
+    for key in ("codec", "codecName", "format", "ext"):
+        if key in track:
+            track[key] = ""
+    for key in ("size", "file_size"):
+        if key in track:
+            track[key] = 0
+
+
+async def _prepare_queue_audio(request: Request, tracks: list[dict], *, budget: float = 2.0) -> None:
+    """Refresh the returned online rows with the same representation as audio-info."""
+    rows = [row for row in tracks if isinstance(row, dict) and is_online_guid(str(row.get("guid") or ""))]
+    if not rows:
+        return
+    register_online_meta(rows)
+    if budget <= 0:
+        for row in rows:
+            _clear_unverified_audio(row)
+        return
+    refreshed = set()
+    file_checks = asyncio.Semaphore(8)
+    source_checks = asyncio.Semaphore(8)
+
+    async def refresh(row: dict) -> None:
+        guid = row["guid"]
+        base = _snapshot_to_info(row)
+        async with file_checks:
+            local = await _local_playback_media(request, guid)
+        if local is not None:
+            data = {**base, **local}
+        else:
+            async with source_checks:
+                if base.get("duration_s") or source_from_online_guid(guid) not in ("netease", "lx"):
+                    selected = await _select_online_playback_media(request, guid, base)
+                    details = None
+                else:
+                    # A queue probe only needs a direct detail lookup. Search
+                    # recovery is reserved for an actual playback request.
+                    selected, details = await asyncio.gather(
+                        _select_online_playback_media(request, guid, base),
+                        _fetch_online_info(request, guid, include_lyric=False),
+                    )
+            if not selected or not selected.get("ext"):
+                return
+            if details and details.get("duration_s"):
+                base["duration_s"] = details["duration_s"]
+            if selected.get("duration_s"):
+                base["duration_s"] = selected["duration_s"]
+            data = _selected_media_metadata(base, selected)
+        updated = build_online_track({**data, "id": guid})
+        for key in ("audioSpec", "duration", "duration_ms", "durationMs", "duration_s",
+                    "codec", "codecName", "format", "ext", "size", "file_size"):
+            if key in row or key in ("audioSpec", "duration"):
+                row[key] = updated[key]
+        refreshed.add(id(row))
+
+    async def refresh_safely(row: dict) -> None:
+        try:
+            await refresh(row)
+        except Exception as error:
+            logger.debug("Queue audio metadata unavailable for %s: %s", row["guid"], type(error).__name__)
+
+    tasks = [asyncio.create_task(refresh_safely(row)) for row in rows]
+    try:
+        await asyncio.wait(tasks, timeout=budget)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for row in rows:
+        if id(row) not in refreshed:
+            _clear_unverified_audio(row)
+
+
 @app.get("/music/api/v1/track/metadata")
 @app.get("/music/api/v1/track/metadata/{subpath:path}")
 @app.get("/music/api/v1/track/audio-info")
@@ -13151,66 +13748,30 @@ async def track_metadata(request: Request, subpath: str = ""):
     if not is_online_guid(guid):
         return await forward_to_upstream(request, get_upstream_client(request.app))
 
-    # 本地命中：直接用本地音频规格（格式/大小/时长），跳过网易直链预取与在线详情请求
-    local = await resolve_local_play(request, guid)
-    if local is None:
-        cached = find_cache_file(guid, playback=True)
-        if cached:
-            def cached_match():
-                try:
-                    stat = os.stat(cached)
-                    with open(cached, "rb") as fp:
-                        ext = _sniff_audio_ext(fp.read(64))
-                    return {"path": cached, "size": stat.st_size, "mtime": stat.st_mtime,
-                            "ext": ext or os.path.splitext(cached)[1].lstrip(".")}
-                except OSError:
-                    return None
-            match = await asyncio.to_thread(cached_match)
-            if match:
-                spec = await localmatch.probe_audio_async(match)
-                if spec:
-                    local = {**match, **spec,
-                             "meta": _online_meta_for_request(request, guid) or {}}
+    local = await _local_playback_media(request, guid)
+    verified = local is not None
     if local is not None:
-        meta = local.get("meta") or {}
-        data = {
-            "title": str(meta.get("title") or ""),
-            "artist": str(meta.get("artist") or ""),
-            "album": str(meta.get("album") or local.get("album") or ""),
-            "duration_s": float(local.get("duration_s") or 0),
-            "ext": str(local.get("ext") or "mp3"),
-            "file_size": local["cue_slice"].size if local.get("cue_slice") else int(local.get("size") or 0),
-            "cover_url": str(meta.get("cover_url") or ""),
-            "audio_spec": local.get("audio_spec") or {},
-        }
+        meta = local.get("meta") or _online_meta_for_request(request, guid) or {}
+        data = {**meta, **local}
+        _remember_played_audio(request, guid, local)
     elif source_from_online_guid(guid) in ("netease", "lx"):
-        data = _online_meta_for_request(request, guid)
+        known = _online_meta_for_request(request, guid)
         async def tags():
-            if data and data.get("duration_s"):
-                return data
-            return await _online_info(request, guid, include_lyric=False) or data
+            if known and known.get("duration_s"):
+                return known
+            return await _online_info(request, guid, include_lyric=False) or known
 
-        async def media():
-            if not _source_enabled(guid):
-                return None
-            binding = _DIRECT_TARGET_BINDINGS.get(_direct_scope(request), guid)
-            provider = source_from_online_guid(guid)
-            if (binding and CONF.get(_DIRECT_PLAY_CONF_KEYS[provider])
-                    and binding.generation == _DIRECT_PLAY_GENERATIONS[provider]):
-                return {"ext": binding.target.ext, "file_size": binding.target.file_size}
-            if source_from_online_guid(guid) == "netease":
-                song_id = song_id_from_online_guid(guid).split(":")[-1]
-                max_q = "exhigh" if _lossless_is_blacklisted(guid) else None
-                url = await resolve_netease_url(get_netease_client(request.app), song_id, max_quality=max_q)
-                return _netease_pin_media(song_id) if url else None
-            max_q = "high" if _lossless_is_blacklisted(guid) else None
-            return await resolve_lx_url_shared(get_lx_client(request.app),
-                song_id_from_online_guid(guid), meta=data, max_quality=max_q)
-
-        tag_info, selected = await asyncio.gather(tags(), media())
+        tag_info, selected = await asyncio.gather(tags(), _select_online_playback_media(request, guid, known))
         data = _selected_media_metadata(tag_info, selected)
+        if selected and selected.get("ext"):
+            verified = True
+            _remember_played_audio(request, guid, {
+                **selected, "duration_s": data.get("duration_s"),
+            })
     else:
-        data = await _online_info(request, guid)
+        selected = await _select_online_playback_media(request, guid, None)
+        verified = bool(selected and selected.get("ext"))
+        data = selected or await _online_info(request, guid)
     data = dict(data) if data else stub_online_info(guid)
     await _fill_playback_track_tags(request, guid, data)
     cached_lyric = read_lyric_cache(guid)
@@ -13224,6 +13785,9 @@ async def track_metadata(request: Request, subpath: str = ""):
             artist=str(data.get("artist") or ""),
         )
     payload = build_metadata_payload(guid, data)
+    if not verified:
+        _clear_unverified_audio(payload["data"])
+        _clear_unverified_audio(payload["data"]["track"])
     if guid in await _online_favorite_set(request):
         if isinstance(payload.get("data"), dict):
             payload["data"]["isFavorite"] = True
@@ -14515,8 +15079,8 @@ async def favorite_track_list(request: Request):
         obj = build_favorite_track_obj(g, _snapshot_to_info(snapshot) if snapshot else None, created_at=it.get("createdAt"), template=template)
         obj["isFavorite"] = True
         online_tracks.append(obj)
+    await _prepare_queue_audio(request, online_tracks)
     online_tracks = disguise_client_json(online_tracks)
-    register_online_meta(online_tracks)
 
     data["list"] = official_list + online_tracks
     data["total"] = official_total + len(online_tracks)
@@ -15659,7 +16223,6 @@ async def playlist_track_list(request: Request):
             return auth_resp or JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
         tracks = dailyrec.stamp_playlist_tracks(
             [build_online_track(row) for row in snapshot["tracks"]], snapshot["updated_at"])
-        register_online_meta(tracks)
         try:
             page = max(1, int(request.query_params.get("page") or 1))
             size = int(request.query_params.get("size") or 50)
@@ -15668,6 +16231,7 @@ async def playlist_track_list(request: Request):
         size = len(tracks) if size == -1 else (size if size > 0 else 50)
         start = (page - 1) * size
         rows = _stamp_online_favorite_state(tracks[start:start + size], await _online_favorite_set_for_user(user_guid))
+        await _prepare_queue_audio(request, rows)
         return JSONResponse(content=disguise_client_json({
             "code": 0, "msg": "ok",
             "data": {"list": rows, "total": len(tracks), "sort": request.query_params.get("sort") or ""},
@@ -15708,6 +16272,7 @@ async def playlist_track_list(request: Request):
             tracks[start:start + size],
             await _online_favorite_set_for_user(user_guid),
         )
+        await _prepare_queue_audio(request, page_tracks)
         return JSONResponse(
             content=disguise_client_json({
                 "code": 0, "msg": "ok",
@@ -15744,6 +16309,7 @@ async def playlist_track_list(request: Request):
             tracks[start:start + size],
             await _online_favorite_set_for_user(user_guid),
         )
+        await _prepare_queue_audio(request, page_tracks)
         return JSONResponse(
             content=disguise_client_json({
                 "code": 0,
@@ -15797,7 +16363,6 @@ async def playlist_track_list(request: Request):
             )
             obj["isFavorite"] = g in fav_guids
             online_objs.append(obj)
-        register_online_meta(online_objs)
 
         try:
             page = max(int(request.query_params.get("page") or 1), 1)
@@ -15817,6 +16382,7 @@ async def playlist_track_list(request: Request):
             hi = max(0, start + size - official_total)
             online_page = online_objs[lo:hi]
 
+        await _prepare_queue_audio(request, online_page)
         data["list"] = official_list + online_page
         data["total"] = official_total + len(online_objs)
         return JSONResponse(content=disguise_client_json(envelope, user_guid=user_guid), headers=headers)
@@ -15849,6 +16415,7 @@ async def playlist_track_list(request: Request):
         tracks[start:start + size],
         await _online_favorite_set_for_user(user_guid),
     )
+    await _prepare_queue_audio(request, page_tracks)
     response = JSONResponse(
         content=disguise_client_json({
             "code": 0,
@@ -16143,6 +16710,12 @@ async def album_detail(request: Request, subpath: str = ""):
 
     payload = await _synthesize_album_payload(request, entry, raw_guid)
     if payload is not None:
+        # The album payload cache stores catalog data shared across requests.
+        data = payload.get("data")
+        if isinstance(data, dict) and isinstance(data.get("tracks"), list):
+            tracks = [dict(track) for track in data["tracks"]]
+            await _prepare_queue_audio(request, tracks)
+            payload = {**payload, "data": {**data, "tracks": tracks}}
         return JSONResponse(content=disguise_client_json(payload))
     logger.info("album detail not synthesizable: source=%s album=%r guid=%s", entry.get("source"), entry.get("album"), raw_guid)
     return JSONResponse(content={"code": -1, "msg": "该音源暂不支持专辑详情", "data": None})
@@ -16170,8 +16743,11 @@ async def track_album_detail_list(request: Request):
     if payload is None:
         return JSONResponse(content={"code": -1, "msg": "该音源暂不支持专辑详情", "data": None})
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    tracks = list(data.get("tracks") or [])
-    return JSONResponse(content=disguise_client_json(_album_list_envelope(request, tracks)))
+    envelope = _album_list_envelope(request, data.get("tracks") or [])
+    tracks = [dict(track) for track in envelope["data"]["list"]]
+    await _prepare_queue_audio(request, tracks)
+    envelope["data"]["list"] = tracks
+    return JSONResponse(content=disguise_client_json(envelope))
 
 
 # === /search/album 在线专辑合并（issue #22，官方 2.5 版客户端专辑搜索 Tab）===
@@ -17596,6 +18172,7 @@ async def _merged_artist_response(request: Request, guid: str, kind: str) -> Res
         provider = catalog["provider"]
         if kind == "track":
             online_cards = _artist_online_track_cards(online_page, template=official_track_template(local))
+            await _prepare_queue_audio(request, online_cards)
         else:
             online_cards = _artist_online_album_cards(provider, online_page)
         payload = _artist_page_envelope(request, len(local) + len(online), local_page + online_cards)
@@ -17640,6 +18217,7 @@ async def track_artist_detail_list(request: Request):
     if type(total) is not int or total < len(infos):
         total = len(infos)
     tracks = _artist_online_track_cards(infos)
+    await _prepare_queue_audio(request, tracks)
     return JSONResponse(content=disguise_client_json(_artist_page_envelope(request, total, tracks)))
 
 
@@ -18426,6 +19004,7 @@ async def event_report(request: Request):
                         snapshot["album"] = album
                     if duration_s:
                         snapshot["duration_s"] = duration_s
+                    snapshot.update(_played_audio(request, guid))
                     recovered = {}
                     if any(dailyrec.history_metadata_missing(snapshot.get(key), guid) for key in ("title", "artist")):
                         if playlist_metadata is None:
@@ -18559,7 +19138,7 @@ async def play_history_list(request: Request):
         obj["isFavorite"] = guid in fav_set
         online_tracks.append(obj)
     # Playback resolves client GUIDs back to online GUIDs before consulting this cache.
-    register_online_meta(online_tracks)
+    await _prepare_queue_audio(request, online_tracks)
     online_tracks = disguise_client_json(online_tracks)
 
     seen = {str(x.get("guid")) for x in official if isinstance(x, dict)}

@@ -4,7 +4,9 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -76,14 +78,16 @@ async def deliver(response, messages, *, spec="2.4", method="GET"):
     await response({"type": "http", "method": method, "asgi": {"spec_version": spec}}, receive, send)
 
 
-def request(range_header=None, *, method="GET", cookie="user=a"):
+def request(range_header=None, *, method="GET", cookie="user=a", peer="127.0.0.1", if_range=None):
     headers = [(b"cookie", cookie.encode()), (b"user-agent", b"test-player")]
     if range_header is not None:
         headers.append((b"range", range_header.encode()))
+    if if_range is not None:
+        headers.append((b"if-range", if_range.encode()))
     return Request({
         "type": "http", "method": method, "app": proxy.app,
         "path": "/music/api/v1/track/stream", "query_string": b"guid=online%3Akuwo%3Aissue153",
-        "client": ("127.0.0.1", 4321), "headers": headers,
+        "client": (peer, 4321), "headers": headers,
     })
 
 
@@ -304,3 +308,334 @@ def test_direct_publication_does_not_overwrite_racing_file(audio, cover, isolate
             assert os.stat(dest).st_mode & 0o777 == 0o640
     assert len(link_attempts) == 1
     assert not list(isolated.rglob("*.part"))
+
+
+@pytest.mark.anyio
+async def test_signed_in_range_resumes_after_peer_change_without_switching_files(tmp_path, monkeypatch):
+    upstream_bytes = b"fLaC" + bytes(range(256)) * 16
+    downloaded_file = tmp_path / "other.flac"
+    downloaded_file.write_bytes(b"fLaC" + b"new audio" * 100)
+
+    async def no_local(*args):
+        return None
+
+    async def upstream(_request, _guid, byte_range, **kwargs):
+        start, end = proxy.parse_http_range(byte_range, len(upstream_bytes))
+        response = httpx.Response(206, content=upstream_bytes[start:end + 1], headers={
+            "content-range": f"bytes {start}-{end}/{len(upstream_bytes)}", "etag": '"same-audio"',
+        })
+        return response, None, "flac", INFO, None, b""
+
+    found = None
+    monkeypatch.setattr(proxy, "resolve_local_play", no_local)
+    monkeypatch.setattr(proxy, "find_cache_file", lambda *_a, **_k: found)
+    monkeypatch.setattr(proxy, "_open_online_stream", upstream)
+    monkeypatch.setattr(proxy, "_source_enabled", lambda *_: True)
+    monkeypatch.setattr(proxy, "_register_full_fetch", lambda *_: None)
+    cellular = "198.51.100.3"
+    wifi = "192.168.31.14"
+    first = await proxy.stream_track(request("bytes=0-127", peer=cellular, cookie="music-token=a; mode=relay"))
+    await deliver(first, [])
+    monkeypatch.setattr(proxy, "time", SimpleNamespace(
+        monotonic=lambda: time.monotonic() + 900, time=time.time,
+    ))
+    found = str(downloaded_file)
+    second = await proxy.stream_track(request("bytes=512-639", peer=wifi, cookie="music-token=a"))
+    messages = []
+    await deliver(second, messages)
+    assert second.headers["content-range"] == f"bytes 512-639/{len(upstream_bytes)}"
+    assert payload(messages) == upstream_bytes[512:640]
+    other_account = await proxy.stream_track(request("bytes=512-639", peer=wifi, cookie="music-token=b"))
+    other_messages = []
+    await deliver(other_account, other_messages)
+    assert other_account.status_code == 200
+    assert "content-range" not in other_account.headers
+    assert payload(other_messages) == downloaded_file.read_bytes()
+    assert proxy._online_playback_key(request(peer=cellular, cookie="mode=relay"), GUID) != proxy._online_playback_key(
+        request(peer=wifi, cookie="mode=relay"), GUID,
+    )
+
+
+@pytest.mark.anyio
+async def test_cached_original_survives_cleanup_and_paused_handoff(monkeypatch):
+    root = Path(proxy.CONF["cache_dir"])
+    root.mkdir(mode=0o700)
+    path = root / (proxy.cache_safe_guid(GUID) + ".flac")
+    cached_audio = b"fLaC" + bytes(range(256)) * 12
+    path.write_bytes(cached_audio)
+    proxy.pbc.publish_rolling(str(root), str(path))
+
+    async def no_local(*args):
+        return None
+
+    async def unexpected_online(*args, **kwargs):
+        pytest.fail("a resumed range switched to the online file")
+
+    monkeypatch.setattr(proxy, "resolve_local_play", no_local)
+    monkeypatch.setattr(proxy, "iter_media_dirs", lambda: [str(root)])
+    monkeypatch.setattr(proxy, "_open_online_stream", unexpected_online)
+    first = await proxy.stream_track(request("bytes=0-127", peer="198.51.100.3",
+                                             cookie="music-token=a; mode=relay"))
+    messages = []
+    await deliver(first, messages)
+    assert payload(messages) == cached_audio[:128]
+
+    monkeypatch.setattr(proxy.pbc, "time", SimpleNamespace(
+        monotonic=lambda: time.monotonic() + 900, time_ns=time.time_ns,
+    ))
+    cleanup = await proxy.pbc.sweep(str(root), None, manual=True, official_paths_provider=set)
+    assert cleanup.skipped_in_use == 1
+    resume = request("bytes=512-639", peer="192.168.31.14", cookie="music-token=a")
+    follow = await proxy.stream_track(resume)
+    messages = []
+    await deliver(follow, messages)
+    assert follow.headers["content-range"] == f"bytes 512-639/{len(cached_audio)}"
+    assert payload(messages) == cached_audio[512:640]
+
+    path.unlink()
+    assert (await proxy.stream_track(resume)).status_code == 409
+    path.write_bytes(b"fLaC" + bytes(len(cached_audio) - 4))
+    assert (await proxy.stream_track(resume)).status_code == 409
+    head = request("bytes=512-639", method="HEAD", peer="192.168.31.14", cookie="music-token=a")
+    assert (await proxy.stream_track(head)).status_code == 409
+    replay = await proxy.stream_track(request("bytes=0-127", peer="192.168.31.14", cookie="music-token=a"))
+    messages = []
+    await deliver(replay, messages)
+    assert replay.status_code == 206 and payload(messages) == path.read_bytes()[:128]
+    proxy._ONLINE_PLAYBACK.clear()
+    after_restart = await proxy.stream_track(resume)
+    messages = []
+    await deliver(after_restart, messages)
+    assert after_restart.status_code == 200 and "content-range" not in after_restart.headers
+    assert payload(messages) == path.read_bytes()
+
+
+@pytest.mark.anyio
+async def test_unversioned_online_snapshot_is_not_spliced_after_prefetch(monkeypatch):
+    monkeypatch.setitem(proxy.CONF, "tee_save_enabled", False)
+    monkeypatch.setitem(proxy.CONF, "auto_cover", False)
+    other_guid = "online:kuwo:prefetch-test"
+    prefix = b"fLaC" + bytes(508)
+    original = prefix + b"a" * 2048
+    replacement = prefix + b"b" * 2048
+    selected = original
+    opened = []
+
+    async def no_local(*args):
+        return None
+
+    async def upstream(_request, guid, byte_range, **kwargs):
+        opened.append((guid, byte_range))
+        audio = selected if guid == GUID else replacement
+        headers = {"content-type": "audio/flac"}
+        if byte_range:
+            start, end = proxy.parse_http_range(byte_range, len(audio))
+            headers["content-range"] = f"bytes {start}-{end}/{len(audio)}"
+            response = httpx.Response(206, content=audio[start:end + 1], headers=headers)
+        else:
+            response = httpx.Response(200, content=audio, headers=headers)
+        return response, None, "flac", INFO, None, b""
+
+    monkeypatch.setattr(proxy, "resolve_local_play", no_local)
+    monkeypatch.setattr(proxy, "find_cache_file", lambda *_a, **_k: None)
+    monkeypatch.setattr(proxy, "_open_online_stream", upstream)
+    monkeypatch.setattr(proxy, "_source_enabled", lambda *_: True)
+    monkeypatch.setattr(proxy, "_register_full_fetch", lambda *_: None)
+    first = await proxy.stream_track(request("bytes=0-127", cookie="music-token=a"))
+    await deliver(first, [])
+    assert opened == [(GUID, "bytes=0-127"), (GUID, None)]
+    selected = replacement
+    prefetch = await proxy.stream_track(request("bytes=0-127", cookie="music-token=a"), other_guid)
+    await deliver(prefetch, [])
+
+    monkeypatch.setattr(proxy.pbc, "time", SimpleNamespace(
+        monotonic=lambda: time.monotonic() + 900, time_ns=time.time_ns,
+    ))
+    cleanup = await proxy.pbc.sweep(proxy.CONF["cache_dir"], None, manual=True, official_paths_provider=set)
+    assert cleanup.skipped_in_use == 2 and cleanup.removed_entries == 0
+    resume = await proxy.stream_track(request("bytes=512-639", cookie="music-token=a"))
+    messages = []
+    await deliver(resume, messages)
+    assert resume.status_code == 206 and payload(messages) == original[512:640]
+    assert len(opened) == 4
+
+    fresh = await proxy.stream_track(request(cookie="music-token=a"))
+    messages = []
+    await deliver(fresh, messages)
+    assert fresh.status_code == 200 and payload(messages) == replacement
+
+
+@pytest.mark.anyio
+async def test_shared_login_range_selects_exact_etag_or_restarts_from_zero(monkeypatch):
+    monkeypatch.setitem(proxy.CONF, "tee_save_enabled", False)
+    monkeypatch.setitem(proxy.CONF, "auto_cover", False)
+    first_version = b"fLaC" + b"a" * 1024
+    second_version = b"fLaC" + b"b" * 1024
+    selected = first_version
+
+    async def no_local(*args):
+        return None
+
+    async def upstream(*args, **kwargs):
+        return httpx.Response(200, content=selected), None, "flac", INFO, None, b""
+
+    monkeypatch.setattr(proxy, "resolve_local_play", no_local)
+    monkeypatch.setattr(proxy, "find_cache_file", lambda *_a, **_k: None)
+    monkeypatch.setattr(proxy, "_open_online_stream", upstream)
+    monkeypatch.setattr(proxy, "_source_enabled", lambda *_: True)
+    account = "music-token=shared"
+    first = await proxy.stream_track(request(cookie=account, peer="192.0.2.1"))
+    await deliver(first, [])
+    selected = second_version
+    second = await proxy.stream_track(request(cookie=account, peer="192.0.2.2"))
+    await deliver(second, [])
+
+    for started, version in ((first, first_version), (second, second_version)):
+        ranged = await proxy.stream_track(request("bytes=512-639", cookie=account,
+                                                   peer="192.0.2.3", if_range=started.headers["etag"]))
+        messages = []
+        await deliver(ranged, messages)
+        assert ranged.status_code == 206 and payload(messages) == version[512:640]
+
+    ambiguous = await proxy.stream_track(request("bytes=512-639", cookie=account, peer="192.0.2.1"))
+    messages = []
+    await deliver(ambiguous, messages)
+    assert ambiguous.status_code == 200 and "content-range" not in ambiguous.headers
+    assert payload(messages) == second_version
+
+
+@pytest.mark.anyio
+async def test_prefetches_keep_cache_until_the_corresponding_binding_is_evicted(monkeypatch):
+    root = Path(proxy.CONF["cache_dir"])
+    root.mkdir(mode=0o700)
+    audio = b"fLaC" + b"a" * 1024
+    monkeypatch.setattr(proxy, "iter_media_dirs", lambda: [str(root)])
+    monkeypatch.setattr(proxy, "_ONLINE_PLAYBACK_MAX", 12)
+
+    async def no_local(*args):
+        return None
+
+    monkeypatch.setattr(proxy, "resolve_local_play", no_local)
+
+    async def play(guid):
+        path = root / (proxy.cache_safe_guid(guid) + ".flac")
+        path.write_bytes(audio)
+        proxy.pbc.publish_rolling(str(root), str(path))
+        response = await proxy.stream_track(request("bytes=0-127"), guid)
+        await deliver(response, [])
+        return path
+
+    first = await play(GUID)
+    for index in range(11):
+        await play(f"online:kuwo:prefetch-{index}")
+
+    monkeypatch.setattr(proxy.pbc, "time", SimpleNamespace(
+        monotonic=lambda: time.monotonic() + 900, time_ns=time.time_ns,
+    ))
+    cleanup = await proxy.pbc.sweep(str(root), None, manual=True, official_paths_provider=set)
+    assert cleanup.skipped_in_use == 12 and cleanup.removed_entries == 0
+    assert first.exists()
+    await play("online:kuwo:next")
+    cleanup = await proxy.pbc.sweep(str(root), None, manual=True, official_paths_provider=set)
+    assert cleanup.removed_entries == 1 and not first.exists()
+
+
+@pytest.mark.anyio
+async def test_unversioned_snapshot_waits_for_existing_download(monkeypatch):
+    monkeypatch.setitem(proxy.CONF, "tee_save_enabled", False)
+    monkeypatch.setitem(proxy.CONF, "auto_cover", False)
+    monkeypatch.setattr(proxy, "_ONLINE_SNAPSHOT_SLOTS", 1)
+    receiving = asyncio.Event()
+    queued_closed = asyncio.Event()
+    release = asyncio.Event()
+    audio = b"fLaC" + b"a" * 512
+    calls = []
+
+    class WaitingAudio(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            receiving.set()
+            await release.wait()
+            yield audio
+
+        async def aclose(self):
+            queued_closed.set()
+
+    async def open_online(_request, guid, _range):
+        calls.append(guid)
+        return httpx.Response(200, content=audio), None, "flac", None, None, b""
+
+    monkeypatch.setattr(proxy, "_open_online_stream", open_online)
+    one = httpx.Response(200, stream=WaitingAudio())
+    two = httpx.Response(200, stream=WaitingAudio())
+    first = asyncio.create_task(proxy._serve_online_snapshot(
+        request(), GUID, None, (one, None, "flac", None, None, b"")))
+    await asyncio.wait_for(receiving.wait(), 3)
+    queued_guid = "online:kuwo:queued"
+    queued = asyncio.create_task(proxy._serve_online_snapshot(
+        request(), queued_guid, None, (two, None, "flac", None, None, b"")))
+    try:
+        await asyncio.wait_for(queued_closed.wait(), 3)
+        assert not queued.done() and calls == []
+    finally:
+        release.set()
+    responses = await asyncio.wait_for(asyncio.gather(first, queued), 3)
+    assert calls == [queued_guid]
+    for response in responses:
+        messages = []
+        await deliver(response, messages)
+        assert response.status_code == 200 and payload(messages) == audio
+
+
+@pytest.mark.anyio
+async def test_cold_flac_snapshot_advertises_verified_length_and_reuses_it(monkeypatch):
+    clean = b"fLaC" + b"A" * 512
+    raw = clean + b"trailer"
+    validations = []
+
+    async def no_local(*args):
+        return None
+
+    async def upstream(_request, _guid, byte_range, **kwargs):
+        headers = {"content-type": "audio/flac", "etag": '"raw-flac"'}
+        if byte_range:
+            start, end = proxy.parse_http_range(byte_range, len(raw))
+            headers["content-range"] = f"bytes {start}-{end}/{len(raw)}"
+            response = httpx.Response(206, content=raw[start:end + 1], headers=headers)
+        else:
+            response = httpx.Response(200, content=raw, headers=headers)
+        return response, None, "flac", INFO, None, b""
+
+    async def validate(path, *, repair_tail):
+        assert repair_tail and Path(path).read_bytes() == raw
+        Path(path).write_bytes(clean)
+        validations.append(path)
+        return True, "ok"
+
+    monkeypatch.setitem(proxy.CONF, "tee_save_enabled", False)
+    monkeypatch.setattr(proxy.tc, "FFMPEG_BIN", "/fixture/ffmpeg")
+    monkeypatch.setattr(proxy, "_dl_check_audio_file", validate)
+    monkeypatch.setattr(proxy, "resolve_local_play", no_local)
+    monkeypatch.setattr(proxy, "find_cache_file", lambda *_a, **_k: None)
+    monkeypatch.setattr(proxy, "_open_online_stream", upstream)
+    monkeypatch.setattr(proxy, "_source_enabled", lambda *_: True)
+
+    head = await proxy.stream_track(request(method="HEAD"))
+    assert head.status_code == 200 and "content-length" not in head.headers
+    first = await proxy.stream_track(request("bytes=0-1"))
+    messages = []
+    await deliver(first, messages)
+    assert first.headers["content-range"] == f"bytes 0-1/{len(clean)}"
+    assert payload(messages) == clean[:2]
+    monkeypatch.setattr(proxy.localmatch, "probe_audio", lambda _media: {"duration_s": 12})
+    media = await proxy._local_playback_media(request(), GUID)
+    assert media["ext"] == "flac" and media["file_size"] == len(clean)
+    resume = await proxy.stream_track(request("bytes=512-522", if_range=first.headers["etag"]))
+    messages = []
+    await deliver(resume, messages)
+    assert resume.headers["content-range"] == f"bytes 512-515/{len(clean)}"
+    assert payload(messages) == clean[512:]
+    fresh = await proxy.stream_track(request())
+    messages = []
+    await deliver(fresh, messages)
+    assert fresh.status_code == 200 and payload(messages) == clean
+    assert fresh.headers["etag"] == first.headers["etag"] and len(validations) == 1

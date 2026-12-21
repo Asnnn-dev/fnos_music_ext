@@ -205,8 +205,9 @@ async def test_get_second_wait_reuses_first_resolution_without_fresh(monkeypatch
             refreshes.append(refresh)
             url = await proxy.resolve_netease_url(client, "56", refresh=refresh)
             assert url
-            partial = httpx.Response(206, content=b"audio", headers={"Content-Range": "bytes 100-104/105"})
-            return (partial, None, "flac", None, None, b"audio")
+            assert range_header is None
+            full = httpx.Response(200, content=b"audio")
+            return (full, None, "flac", None, None, b"")
 
         monkeypatch.setattr(proxy.asyncio, "wait_for", scaled_wait)
         monkeypatch.setattr(proxy, "_open_online_stream", open_stream)

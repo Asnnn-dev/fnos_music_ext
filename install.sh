@@ -1955,12 +1955,17 @@ lx_verify_and_activate() {
 
 # Repo-internal directories writable by container/group
 for _d in recommend_cache online_favorites playlist_tracks play_history cache preview_image; do
-    if [ -d "${BASE_DIR}/$_d" ]; then
-        chown -R ":${APP_GID:-1000}" "${BASE_DIR}/$_d" 2>/dev/null || true
-        chmod 0770 "${BASE_DIR}/$_d" 2>/dev/null || true
-        find "${BASE_DIR}/$_d" -type d -exec chmod 0770 {} + 2>/dev/null || true
-        find "${BASE_DIR}/$_d" -type f -exec chmod 0660 {} + 2>/dev/null || true
-        setfacl -m "g::rwx" "${BASE_DIR}/$_d" 2>/dev/null || true
+    _state_dir="${BASE_DIR}/$_d"
+    if [ -d "$_state_dir" ]; then
+        # Playback cache bookkeeping is private to the proxy, unlike audio data.
+        _private_cache_dir="${BASE_DIR}/cache/.fnmusic-playback-gc"
+        find "$_state_dir" -path "$_private_cache_dir" -prune -o \
+            -exec chown -h ":${APP_GID:-1000}" {} + 2>/dev/null || true
+        find "$_state_dir" -path "$_private_cache_dir" -prune -o \
+            -type d -exec chmod 0770 {} + 2>/dev/null || true
+        find "$_state_dir" -path "$_private_cache_dir" -prune -o \
+            -type f -exec chmod 0660 {} + 2>/dev/null || true
+        setfacl -m "g::rwx" "$_state_dir" 2>/dev/null || true
     fi
 done
 for _f in album_registry.json llm_usage.json; do
