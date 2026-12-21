@@ -191,6 +191,72 @@ def test_virtual_playlist_global_scope_keeps_qq_track_order(tmp_path, monkeypatc
         assert result["total"] == 28
         assert [track["title"].removeprefix("☁️ ") for track in result["list"]] == [
             row["title"] for row in tracks[10:20]]
+    scope = "playlist:" + "c" * 32
+    added = {"link": "https://y.qq.com/n/ryqq/playlist/456", "attempts": 7}
+    fetch.return_value = {"name": "周末听歌", "tracks": rows("B", 45)}
+    asyncio.run(service.refresh(scope, added, manual=True))
+    configs = {qqdaily.GLOBAL_SCOPE: config, scope: added}
+    monkeypatch.setitem(proxy_app.CONF, "qq_daily_by_scope", json.dumps(configs))
+    added_guid = proxy_app.fake_official_guid(qqdaily.playlist_guid(scope))
+    added_detail = f"/music/api/v1/playlist/detail?guid={added_guid}"
+    added_tracks = f"/music/api/v1/track/playlist-detail/list?playlistGUID={added_guid}"
+    assert [card["name"] for card in client.get(path, headers=alice).json()["data"]["list"]] == [
+        qqdaily.NAME, "周末听歌",
+    ]
+    assert client.get(added_detail, headers=bob).json()["data"]["trackCount"] == 45
+    assert client.get(added_tracks, headers=bob).json()["data"]["total"] == 45
+    configs[scope]["enabled"] = False
+    monkeypatch.setitem(proxy_app.CONF, "qq_daily_by_scope", json.dumps(configs))
+    assert [card["name"] for card in client.get(path, headers=alice).json()["data"]["list"]] == [qqdaily.NAME]
+    assert client.get(added_detail, headers=alice).json()["code"] != 0
     assert client.get(path).json()["data"]["list"] == []
     assert client.get(detail).json()["code"] != 0
     assert client.get(url).json()["code"] != 0
+
+
+
+def test_added_qq_playlist_has_independent_refresh_and_accepts_unchanged_source(tmp_path):
+    now = datetime(2026, 12, 21, tzinfo=qqdaily.SHANGHAI).timestamp()
+    config = {"link": "https://y.qq.com/n/ryqq/playlist/456", "attempts": 3}
+    daily = AsyncMock(return_value={"updated_at": int(now), "tracks": rows()})
+    ordinary = AsyncMock(return_value={
+        "name": "周末听歌", "tracks": rows("B", 45), "updated_at": int(now - 86400),
+    })
+    scope = "playlist:" + "a" * 32
+    service = qqdaily.DailyPlaylist(tmp_path, daily, lambda: now, fetch_playlist=ordinary)
+
+    async def run():
+        added = await service.refresh(scope, config, manual=True)
+        assert (added["reason"], added["name"], added["track_count"], added["attempts"]) == (
+            "ready", "周末听歌", 45, 0,
+        )
+        await service.refresh(scope, config)
+        ordinary.assert_awaited_once_with("456")
+        daily.assert_not_awaited()
+        assert not service.snapshot(qqdaily.GLOBAL_SCOPE, config)
+        await service.refresh(qqdaily.GLOBAL_SCOPE, config)
+        assert len(service.snapshot(qqdaily.GLOBAL_SCOPE, config)["tracks"]) == 30
+        assert len(service.snapshot(scope, config)["tracks"]) == 45
+        assert qqdaily.playlist_scope(qqdaily.playlist_guid(scope)) == scope
+
+    asyncio.run(run())
+
+
+
+def test_qq_playlist_switches_are_independent_and_keep_saved_settings(monkeypatch):
+    daily = {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5}
+    ordinary = {"link": "https://y.qq.com/n/ryqq/playlist/456", "attempts": 7}
+    scope = "playlist:" + "b" * 32
+    other = "playlist:" + "c" * 32
+    configs = {"all": daily, scope: {**ordinary, "enabled": False},
+               other: {"link": "https://y.qq.com/n/ryqq/playlist/789", "attempts": 3}}
+    monkeypatch.setitem(proxy_app.CONF, "qq_daily_by_scope", json.dumps(configs))
+    monkeypatch.setitem(proxy_app.CONF, "qq_daily_enabled", True)
+    assert proxy_app._qq_playlist_configs() == {"all": daily, other: configs[other]}
+    assert proxy_app._qq_playlist_configs(include_disabled=True) == configs
+    assert not proxy_app._qq_playlist_snapshot(qqdaily.playlist_guid(scope))
+
+    monkeypatch.setitem(proxy_app.CONF, "qq_daily_enabled", False)
+    configs[scope]["enabled"] = True
+    monkeypatch.setitem(proxy_app.CONF, "qq_daily_by_scope", json.dumps(configs))
+    assert proxy_app._qq_playlist_configs() == {scope: configs[scope], other: configs[other]}

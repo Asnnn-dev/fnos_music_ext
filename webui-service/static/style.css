@@ -601,6 +601,21 @@ body.is-public-reordering #public-selected .public-selected {
   display: flex; align-items: center; justify-content: center;
   padding: 20px; backdrop-filter: blur(2px);
 }
+#qq-daily-settings { border-top: 1px solid var(--line); }
+.qq-playlist-row { cursor: default; overflow-wrap: anywhere; }
+.qq-playlist-row.switch-row { border-bottom: 1px solid var(--line); }
+.qq-playlist-actions { display: flex; align-items: center; flex-shrink: 0; gap: 10px; }
+.qq-playlist-edit { border-color: transparent; background: transparent; color: var(--muted); }
+.qq-playlist-dialog {
+  width: min(540px, calc(100% - 32px)); max-width: none; max-height: calc(100% - 32px);
+  padding: 0; border: 0; border-radius: var(--radius); background: var(--card);
+  color: var(--text);
+}
+.qq-playlist-dialog::backdrop { background: rgba(15, 23, 42, .46); }
+.qq-playlist-dialog .modal-card { width: 100%; max-height: none; }
+.qq-playlist-dialog .modal-title { margin-bottom: 0; }
+.qq-playlist-status:empty { display: none; }
+
 .modal-card {
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
   box-shadow: var(--shadow-lg);

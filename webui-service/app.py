@@ -330,6 +330,12 @@ def write_env(updates: dict[str, str]) -> list[str]:
                     mapping.pop(scope, None)
                 else:
                     mapping[scope] = record
+            shared = [qqdaily.playlist_id(record["link"]) for scope, record in mapping.items()
+                      if qqdaily.is_shared_scope(scope)]
+            if len(shared) > qqdaily.MAX_PLAYLISTS:
+                raise ValueError(f"最多可配置 {qqdaily.MAX_PLAYLISTS} 个 QQ 音乐歌单")
+            if len(set(shared)) != len(shared):
+                raise ValueError("这个 QQ 音乐歌单已添加")
             updates[qqdaily.CONFIG_KEY] = json.dumps(mapping, ensure_ascii=False, separators=(",", ":"))
         if "FNMUSIC_PUBLIC_PLAYLISTS_BY_USER" in updates:
             current = read_env()
@@ -1168,7 +1174,7 @@ def _normalize_lx_source_order(raw) -> str:
 def _normalize_value(key: str, raw) -> str:
     if key == qqdaily.CONFIG_KEY:
         patch = qqdaily.parse_configs(raw, patch=True, allow_short=True)
-        if patch.keys() - {qqdaily.GLOBAL_SCOPE}:
+        if not all(qqdaily.is_shared_scope(scope) for scope in patch):
             raise ValueError("QQ 日推请使用全局配置")
         return json.dumps(patch, ensure_ascii=False, separators=(",", ":"))
     if key == "FNMUSIC_ONLINE_TRACK_LABEL":
@@ -3111,7 +3117,7 @@ async def api_qq_daily(request: Request):
     except ValueError:
         body = None
     if (not isinstance(body, dict) or set(body) != {"scope", "refresh"}
-            or body["scope"] != qqdaily.GLOBAL_SCOPE
+            or not qqdaily.is_shared_scope(body["scope"])
             or type(body["refresh"]) is not bool):
         raise HTTPException(status_code=400, detail="QQ 日推参数无效")
     result = await _try_maintenance_socket("POST", qqdaily.MAINTENANCE_PATH, body, timeout=20.0)

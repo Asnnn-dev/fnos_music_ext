@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 GUID = "online:playlist:qq-daily"
 FAKE_GUID = hashlib.md5(f"fnmusic-ext::{GUID}".encode()).hexdigest()
 NAME = "每日30首"
+MAX_PLAYLISTS = 50
+LIST_SCOPE = "list"
 CONFIG_KEY = "FNMUSIC_QQ_DAILY_BY_SCOPE"
 GLOBAL_SCOPE = "all"
 MAINTENANCE_PATH = "/api/maintenance/qq-daily"
@@ -29,8 +31,37 @@ SHANGHAI = ZoneInfo("Asia/Shanghai")
 logger = logging.getLogger(__name__)
 
 
+def is_playlist_scope(scope: str) -> bool:
+    return isinstance(scope, str) and bool(re.fullmatch(r"playlist:[a-f0-9]{32}", scope))
+
+
+def is_shared_scope(scope: str) -> bool:
+    return scope == GLOBAL_SCOPE or is_playlist_scope(scope)
+
+
+def playlist_guid(scope: str) -> str:
+    return GUID if scope == GLOBAL_SCOPE else f"{GUID}:{scope.split(':', 1)[1]}"
+
+
+def playlist_scope(guid: str) -> str:
+    if guid == GUID:
+        return GLOBAL_SCOPE
+    if isinstance(guid, str) and guid.startswith(GUID + ":"):
+        scope = "playlist:" + guid[len(GUID) + 1:]
+        if is_playlist_scope(scope):
+            return scope
+    return ""
+
+
+def valid_request(body) -> bool:
+    if not isinstance(body, dict) or set(body) != {"scope", "refresh"}:
+        return False
+    scope, refresh = body["scope"], body["refresh"]
+    return type(refresh) is bool and (is_shared_scope(scope) or (scope == LIST_SCOPE and not refresh))
+
+
 def valid_scope(scope: str) -> bool:
-    return scope == GLOBAL_SCOPE or bool(re.fullmatch(r"user:[a-zA-Z0-9_-]{1,128}", scope)
+    return is_shared_scope(scope) or bool(re.fullmatch(r"user:[a-zA-Z0-9_-]{1,128}", scope)
                                   and scope != "user:shared")
 
 
@@ -93,7 +124,8 @@ def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -
         if patch and record is None:
             result[scope] = None
             continue
-        if not isinstance(record, dict) or set(record) != {"link", "attempts"}:
+        optional = {"enabled"} if is_playlist_scope(scope) else set()
+        if not isinstance(record, dict) or set(record) - optional != {"link", "attempts"}:
             raise ValueError("QQ 日推账号配置无效")
         link, attempts = record["link"], record["attempts"]
         if allow_short and isinstance(link, str) and len(link) <= 4000:
@@ -109,6 +141,10 @@ def parse_configs(raw: str, *, patch: bool = False, allow_short: bool = False) -
         if type(attempts) is not int or not 1 <= attempts <= 144:
             raise ValueError("QQ 日推尝试次数须为 1 到 144 的整数")
         result[scope] = {"link": normalized, "attempts": attempts}
+        if "enabled" in record:
+            if type(record["enabled"]) is not bool:
+                raise ValueError("QQ 歌单开关设置无效")
+            result[scope]["enabled"] = record["enabled"]
     return result
 
 
@@ -176,7 +212,7 @@ def _atomic_write(path: Path, state: dict) -> None:
 
 
 class DailyPlaylist:
-    def __init__(self, root, fetch, clock=time.time):
+    def __init__(self, root, fetch, clock=time.time, *, fetch_playlist=None):
         base = Path(root)
         legacy = base / "qq-daily"
         self.root = base / "config" / "qq-daily"
@@ -187,6 +223,7 @@ class DailyPlaylist:
             except OSError:
                 self.root = legacy
         self.fetch = fetch
+        self.fetch_playlist = fetch_playlist or fetch
         self.clock = clock
         self.locks = WeakValueDictionary()
 
@@ -237,6 +274,7 @@ class DailyPlaylist:
         count = run.get("attempts", 0)
         limit = config["attempts"]
         return {"day": day, "source_day": snapshot.get("day"), "observed_day": run.get("observed_day"),
+                "name": snapshot.get("name") or (NAME if scope == GLOBAL_SCOPE else None),
                 "track_count": len(snapshot.get("tracks", [])), "attempts": count, "limit": limit,
                 "reason": run.get("reason", "ready" if today else "waiting"),
                 "checked_at": run.get("checked_at"),
@@ -269,8 +307,8 @@ class DailyPlaylist:
             _atomic_write(path, state)
 
             try:
-                await self._fetch_snapshot(config, state, run)
-                if not manual and run["reason"] != "ready":
+                await self._fetch_snapshot(scope, config, state, run)
+                if not manual and scope == GLOBAL_SCOPE and run["reason"] != "ready":
                     _set_retry_interval(run)
                 try:
                     _atomic_write(path, state)
@@ -281,10 +319,12 @@ class DailyPlaylist:
                 self._log_attempt(run, manual, self.status(scope, config)["next_at"])
             return self.status(scope, config)
 
-    async def _fetch_snapshot(self, config: dict, state: dict, run: dict) -> None:
+    async def _fetch_snapshot(self, scope: str, config: dict, state: dict, run: dict) -> None:
         day = run["day"]
         try:
-            payload = await self.fetch(playlist_id(config["link"]))
+            is_daily = scope == GLOBAL_SCOPE
+            fetch = self.fetch if is_daily else self.fetch_playlist
+            payload = await fetch(playlist_id(config["link"]))
             diagnostics = payload.get("diagnostics")
             if isinstance(diagnostics, dict):
                 run["diagnostics"] = diagnostics
@@ -304,11 +344,14 @@ class DailyPlaylist:
                 and re.fullmatch(r"lx:tx:[A-Za-z0-9]+", row["id"]) for row in rows
             ):
                 run["reason"] = "incomplete"
-            elif observed != day or china_day(self.clock()) != day:
+            elif is_daily and (observed != day or china_day(self.clock()) != day):
                 run["reason"] = "source_date" if observed else "missing_date"
             else:
-                state["snapshot"] = {"day": day, "updated_at": timestamp,
-                                     "cover": payload.get("cover") or "", "tracks": rows}
+                state["snapshot"] = {
+                    "day": day, "updated_at": timestamp if observed else int(self.clock()),
+                    "name": NAME if is_daily else str(payload.get("name") or "QQ 音乐歌单"),
+                    "cover": payload.get("cover") or "", "tracks": rows,
+                }
                 run["reason"] = "ready"
         except Exception as error:
             # HTTP exceptions can contain remote URLs. Log the class only.

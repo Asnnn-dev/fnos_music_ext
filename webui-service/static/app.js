@@ -64,10 +64,12 @@ const LX_SOURCE_STATUS_LABEL = { success: "运行就绪", failed: "运行失败"
 let updateInfo = null;    // /api/update-check 结果（菜单红点 / NEW 标记 / 详情弹窗共用）
 let publicSelection = [];
 const QQ_DAILY_CONFIG_KEY = "FNMUSIC_QQ_DAILY_BY_SCOPE";
-let qqDailyDraft = null;
-let qqDailyChanged = false;
-let qqDailyStatusSeq = 0;
-let qqDailyBusy = false;
+const QQ_DAILY_ENABLED_KEY = "FNMUSIC_QQ_DAILY_ENABLED";
+let qqPlaylistRecords = {};
+let qqPlaylistStatuses = {};
+let qqPlaylistScope = "";
+let qqPlaylistStatusSeq = 0;
+let qqPlaylistBusy = false;
 let publicUsers = [];
 let publicUsersReady = false;
 let publicUsersSeq = 0;
@@ -874,15 +876,8 @@ function applyConfigToForm() {
   $("#recommend-hot").checked = v.FNMUSIC_RECOMMEND_HOT === "true";
   $("#recommend-daily").checked = v.FNMUSIC_RECOMMEND_DAILY === "true";
   $("#public-playlists-enabled").checked = v.FNMUSIC_PUBLIC_PLAYLISTS_ENABLED === "true";
-  $("#qq-daily-section").hidden = !configSchema[QQ_DAILY_CONFIG_KEY];
-  $("#qq-daily-enabled").checked = v.FNMUSIC_QQ_DAILY_ENABLED === "true";
-  try {
-    qqDailyDraft = JSON.parse(v[QQ_DAILY_CONFIG_KEY] || "{}")?.all ?? null;
-  } catch (_) {
-    qqDailyDraft = null;
-  }
-  qqDailyChanged = false;
-  renderQqDaily();
+  readQqPlaylistConfig();
+  void loadQqPlaylistStatuses();
   const supportsSyncAll = Boolean(configSchema.FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL);
   const syncAllEl = $("#public-playlists-sync-all");
   syncAllEl.disabled = !supportsSyncAll || !$("#public-playlists-enabled").checked;
@@ -1151,16 +1146,6 @@ function collectConfig() {
   if (configSchema[NETEASE_RECIPIENTS_KEY] && publicUsersReady && !musicUsersLoading && neteaseRecipientsEdited
       && neteaseRecipientsChanged()) {
     values[NETEASE_RECIPIENTS_KEY] = JSON.stringify([...neteaseRecipients].sort());
-  }
-  if (configSchema[QQ_DAILY_CONFIG_KEY]) {
-    values.FNMUSIC_QQ_DAILY_ENABLED = $("#qq-daily-enabled").checked;
-    if (qqDailyChanged) {
-      const record = qqDailyDraft?.link ? qqDailyDraft : null;
-      if (record && (!Number.isInteger(record.attempts) || record.attempts < 1 || record.attempts > 144)) {
-        throw new Error("QQ 日推尝试次数须为 1 到 144 的整数");
-      }
-      values[QQ_DAILY_CONFIG_KEY] = JSON.stringify({all: record});
-    }
   }
   Object.assign(values, userStorageConfigPatch());
   const dlDir = values.FNMUSIC_TEE_SAVE_DIR;
@@ -1929,11 +1914,7 @@ $("#netease-users-select-all").addEventListener("click", () => setAllNeteaseReci
 $("#netease-users-clear").addEventListener("click", () => setAllNeteaseRecipients(false));
 $("#netease-users-retry").addEventListener("click", () => loadMusicUsers());
 
-function qqDailyEnabled() {
-  return Boolean(configSchema[QQ_DAILY_CONFIG_KEY] && $("#qq-daily-enabled").checked);
-}
-
-function qqDailyStatusMessage(status) {
+function qqDailyStatusMessage(status, enabled = true) {
   if (!status) return "等待配置保存并生效。";
   if (status.busy) return "正在向 QQ 音乐读取歌单…";
   const messages = {
@@ -1947,7 +1928,9 @@ function qqDailyStatusMessage(status) {
     parts.push("QQ 来源日期 " + status.observed_day);
   }
   parts.push("自动尝试 " + status.attempts + "/" + status.limit + " 次");
-  if (status.reason !== "ready" && status.attempts >= status.limit) {
+  if (!enabled) {
+    parts.push("已暂停自动刷新");
+  } else if (status.reason !== "ready" && status.attempts >= status.limit) {
     parts.push("今日自动尝试已用完，可立即刷新");
   } else if (status.reason !== "ready" && status.next_at) {
     parts.push("下次自动尝试 " + new Date(status.next_at * 1000).toLocaleTimeString("zh-CN", {
@@ -1957,74 +1940,213 @@ function qqDailyStatusMessage(status) {
   return parts.join(" · ");
 }
 
-function qqDailySaved() {
-  return Boolean(qqDailyDraft?.link && !qqDailyChanged && configValues.FNMUSIC_QQ_DAILY_ENABLED === "true");
+function readQqPlaylistConfig() {
+  try {
+    qqPlaylistRecords = JSON.parse(configValues[QQ_DAILY_CONFIG_KEY] || "{}");
+  } catch (_) {
+    qqPlaylistRecords = {};
+  }
+  renderQqPlaylists();
 }
 
-async function loadQqDailyStatus(refresh = false) {
-  if (!qqDailyEnabled() || qqDailyBusy) return;
-  const label = $("#qq-daily-status");
-  const button = $("#qq-daily-refresh");
-  const seq = ++qqDailyStatusSeq;
-  button.disabled = !qqDailySaved();
-  if (!qqDailySaved()) {
-    label.textContent = "填写分享链接并保存后开始刷新。";
+function qqPlaylistEnabled(scope) {
+  return scope === "all"
+    ? configValues[QQ_DAILY_ENABLED_KEY] === "true"
+    : qqPlaylistRecords[scope]?.enabled !== false;
+}
+
+function renderQqPlaylists() {
+  const panel = $("#qq-daily-settings");
+  panel.hidden = !configSchema[QQ_DAILY_CONFIG_KEY];
+  if (panel.hidden) return;
+  const list = $("#qq-playlist-list");
+  list.replaceChildren();
+  const extra = Object.keys(qqPlaylistRecords).filter((scope) => scope.startsWith("playlist:"));
+  for (const scope of ["all", ...extra]) {
+    const row = document.createElement("div");
+    row.className = "switch-row qq-playlist-row";
+    const status = qqPlaylistStatuses[scope];
+    const record = qqPlaylistRecords[scope];
+    const name = scope === "all" ? "每日30首" : status?.name || ("QQ 歌单 · " + record.link.split("/").at(-1));
+    const enabled = qqPlaylistEnabled(scope);
+    const details = document.createElement("span");
+    details.textContent = `显示「${name}」`;
+    const note = document.createElement("span");
+    note.className = "sub";
+    note.textContent = !enabled
+      ? "已关闭 · 暂停自动刷新"
+      : record ? (status ? qqDailyStatusMessage(status) : "等待读取状态") : "未配置分享链接";
+    details.appendChild(note);
+    row.appendChild(details);
+    const actions = document.createElement("div");
+    actions.className = "qq-playlist-actions";
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "btn small qq-playlist-edit";
+    edit.textContent = "设置";
+    edit.setAttribute("aria-label", "设置 " + name);
+    edit.addEventListener("click", () => openQqPlaylist(scope));
+    actions.appendChild(edit);
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = enabled;
+    toggle.dataset.qqPlaylistSwitch = scope;
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", "启用 " + name);
+    toggle.addEventListener("change", () => setQqPlaylistEnabled(scope, toggle.checked));
+    actions.appendChild(toggle);
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+}
+
+async function qqPlaylistRequest(scope, refresh = false) {
+  return api("/api/maintenance/qq-daily", {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({scope, refresh}),
+  }, 23000);
+}
+
+async function loadQqPlaylistStatuses() {
+  if (!configSchema[QQ_DAILY_CONFIG_KEY] || qqPlaylistBusy) return;
+  const seq = ++qqPlaylistStatusSeq;
+  try {
+    const data = await qqPlaylistRequest("list");
+    if (seq !== qqPlaylistStatusSeq || qqPlaylistBusy) return;
+    const statuses = data.statuses || {};
+    if (JSON.stringify(statuses) === JSON.stringify(qqPlaylistStatuses)) return;
+    qqPlaylistStatuses = statuses;
+    const focused = document.activeElement?.dataset.qqPlaylistSwitch;
+    renderQqPlaylists();
+    if (focused) $(`[data-qq-playlist-switch="${focused}"]`)?.focus();
+  } catch (_) {
+    // 列表仍可编辑。弹窗里的手动刷新会显示请求错误。
+  }
+}
+
+function openQqPlaylist(scope) {
+  const record = qqPlaylistRecords[scope];
+  const status = qqPlaylistStatuses[scope];
+  qqPlaylistScope = scope;
+  $("#qq-playlist-title").textContent = !scope ? "新增 QQ 音乐歌单" :
+    scope === "all" ? "每日30首设置" : (status?.name || "QQ 音乐歌单") + "设置";
+  $("#qq-daily-link").value = record?.link || "";
+  $("#qq-daily-attempts").value = record?.attempts ?? 5;
+  $("#qq-playlist-schedule").textContent = scope === "all"
+    ? "北京时间 00:00 开始检查。QQ 仍是昨天时，前 3 次间隔 1 分钟，其余间隔 10 分钟。"
+    : "北京时间每天检查一次。失败后每隔 10 分钟重试，直到达到尝试次数。";
+  $("#qq-daily-status").textContent = status ? qqDailyStatusMessage(status, qqPlaylistEnabled(scope)) : "";
+  $("#qq-playlist-dialog").showModal();
+}
+
+async function persistQqPlaylistSettings(values) {
+  let result = await api("/api/config", {
+    method: "PUT",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({values, base_revision: currentConfigRevision || null}),
+  }, 60000);
+  if (result.job_id && ["pending", "running"].includes(result.status)) {
+    result = await pollConfigJob(result.job_id, null, 60000);
+  }
+  if (!result.values || !Object.keys(values).every((key) => Object.hasOwn(result.values, key))) {
+    throw new Error("未确认歌单设置已保存，请重试。");
+  }
+  if (result.new_revision) currentConfigRevision = result.new_revision;
+  configValues = {...configValues, ...result.values};
+}
+
+async function setQqPlaylistEnabled(scope, enabled) {
+  const selector = `[data-qq-playlist-switch="${scope}"]`;
+  const focus = document.activeElement === $(selector);
+  if (qqPlaylistBusy || $("#save-btn").disabled) {
+    if ($(selector)) $(selector).checked = !enabled;
+    toast("正在保存设置，请稍后重试。", "warn");
     return;
   }
-  if (refresh) {
-    qqDailyBusy = true;
-    button.disabled = true;
-    label.textContent = "正在向 QQ 音乐读取歌单…";
-  }
+  const values = scope === "all"
+    ? {[QQ_DAILY_ENABLED_KEY]: enabled}
+    : {[QQ_DAILY_CONFIG_KEY]: JSON.stringify({[scope]: {...qqPlaylistRecords[scope], enabled}})};
+  qqPlaylistBusy = true;
+  qqPlaylistStatusSeq++;
+  $("#save-btn").disabled = true;
+  $("#qq-playlist-list").setAttribute("aria-busy", "true");
+  $$("[data-qq-playlist-switch]").forEach((input) => { input.disabled = true; });
   try {
-    const data = await api("/api/maintenance/qq-daily", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({scope: "all", refresh}),
-    }, 23000);
-    if (seq === qqDailyStatusSeq) label.textContent = qqDailyStatusMessage(data.status);
+    await persistQqPlaylistSettings(values);
   } catch (error) {
-    if (seq === qqDailyStatusSeq) label.textContent = error.message;
+    toast(error.message, "fail");
   } finally {
-    if (refresh) qqDailyBusy = false;
-    if (seq === qqDailyStatusSeq) button.disabled = !qqDailySaved();
-    else if (refresh) void loadQqDailyStatus();
+    qqPlaylistBusy = false;
+    $("#save-btn").disabled = false;
+    $("#qq-playlist-list").removeAttribute("aria-busy");
+    readQqPlaylistConfig();
+    if (focus) $(selector)?.focus();
   }
 }
 
-function renderQqDaily() {
-  const enabled = qqDailyEnabled();
-  $("#qq-daily-settings").hidden = !enabled;
-  $("#qq-daily-link").value = qqDailyDraft?.link || "";
-  $("#qq-daily-attempts").value = qqDailyDraft?.attempts ?? 5;
-  if (qqDailyBusy) {
-    qqDailyStatusSeq++;
-    $("#qq-daily-refresh").disabled = true;
-  } else if (enabled) {
-    void loadQqDailyStatus();
-  } else {
-    qqDailyStatusSeq++;
+async function saveQqPlaylist(refresh) {
+  if (qqPlaylistBusy || !$("#qq-playlist-form").reportValidity()) return;
+  if ($("#save-btn").disabled) {
+    $("#qq-daily-status").textContent = "正在保存其他设置，请稍后重试。";
+    return;
+  }
+  const field = $("#qq-daily-status");
+  const link = $("#qq-daily-link").value.trim();
+  if (!link) {
+    field.textContent = "请粘贴 QQ 音乐歌单分享链接。";
+    return;
+  }
+  const record = {link, attempts: Number($("#qq-daily-attempts").value)};
+  const scope = qqPlaylistScope ||
+    "playlist:" + Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const old = qqPlaylistRecords[scope];
+  if (old?.enabled !== undefined) record.enabled = old.enabled;
+  const controls = ["#qq-playlist-close", "#qq-daily-refresh", "#qq-playlist-save", "#qq-daily-link", "#qq-daily-attempts", "#save-btn"]
+    .map((selector) => $(selector));
+  qqPlaylistBusy = true;
+  controls.forEach((control) => { control.disabled = true; });
+  try {
+    if (old?.link !== record.link || old?.attempts !== record.attempts) {
+      field.textContent = "正在保存歌单…";
+      await persistQqPlaylistSettings({[QQ_DAILY_CONFIG_KEY]: JSON.stringify({[scope]: record})});
+      delete qqPlaylistStatuses[scope];
+      readQqPlaylistConfig();
+      qqPlaylistScope = scope;
+      $("#qq-daily-link").value = qqPlaylistRecords[scope]?.link || link;
+      if (!refresh) {
+        $("#qq-playlist-dialog").close();
+        return;
+      }
+    } else if (!refresh) {
+      $("#qq-playlist-dialog").close();
+      return;
+    }
+    field.textContent = "正在向 QQ 音乐读取歌单…";
+    qqPlaylistStatusSeq++;
+    const data = await qqPlaylistRequest(scope, true);
+    qqPlaylistStatuses[scope] = data.status;
+    field.textContent = qqDailyStatusMessage(data.status, qqPlaylistEnabled(scope));
+    renderQqPlaylists();
+  } catch (error) {
+    field.textContent = error.message;
+  } finally {
+    qqPlaylistBusy = false;
+    controls.forEach((control) => { control.disabled = false; });
+    if (!refresh) void loadQqPlaylistStatuses();
   }
 }
 
-function editQqDaily() {
-  const attempts = $("#qq-daily-attempts").value;
-  qqDailyDraft = {
-    link: $("#qq-daily-link").value.trim(),
-    attempts: attempts ? Number(attempts) : NaN,
-  };
-  qqDailyChanged = true;
-  markDirty("QQ 日推配置待保存");
-  void loadQqDailyStatus();
-}
-
-$("#qq-daily-link").addEventListener("input", editQqDaily);
-$("#qq-daily-attempts").addEventListener("input", editQqDaily);
-$("#qq-daily-refresh").addEventListener("click", () => loadQqDailyStatus(true));
-$("#qq-daily-enabled").addEventListener("change", () => {
-  markDirty("QQ 日推配置待保存");
-  renderQqDaily();
+$("#qq-playlist-add").addEventListener("click", () => openQqPlaylist(""));
+$("#qq-playlist-close").addEventListener("click", () => $("#qq-playlist-dialog").close());
+$("#qq-playlist-dialog").addEventListener("cancel", (event) => {
+  if (qqPlaylistBusy) event.preventDefault();
 });
+$("#qq-playlist-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  return saveQqPlaylist(false);
+});
+$("#qq-daily-refresh").addEventListener("click", () => saveQqPlaylist(true));
 
 function renderMusicUsers() {
   const panel = $("#public-users-panel");
@@ -6245,6 +6367,6 @@ $("#playlist-tasks-next")?.addEventListener("click", () => {
   if ($("#public-playlists-enabled").checked) await showPublicBrowser();
   setInterval(loadStatus, 15000);
   setInterval(() => {
-    if ($("#qq-daily-settings").getClientRects().length) void loadQqDailyStatus();
+    if ($("#qq-daily-settings").getClientRects().length) void loadQqPlaylistStatuses();
   }, 30000);
 })();

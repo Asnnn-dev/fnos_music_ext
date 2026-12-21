@@ -11,11 +11,14 @@ import stat
 from pathlib import Path
 
 try:
+    from .qqdaily import valid_request as valid_qq_request
     from .sidebar_order import valid_ids, valid_user
 except ImportError:
     try:
+        from qqdaily import valid_request as valid_qq_request
         from sidebar_order import valid_ids, valid_user
     except ImportError:
+        from proxy.qqdaily import valid_request as valid_qq_request
         from proxy.sidebar_order import valid_ids, valid_user
 
 DEFAULT_SOCKET = "/run/fnmusic-ext/maintenance.sock"
@@ -150,8 +153,7 @@ def _validate_body(method: str, path: str, body):
 
 
 def validate_qq_daily(body) -> dict:
-    if (not isinstance(body, dict) or set(body) != {"scope", "refresh"}
-            or body["scope"] != "all" or type(body["refresh"]) is not bool):
+    if not valid_qq_request(body):
         raise ValueError("QQ 日推参数无效")
     return body
 

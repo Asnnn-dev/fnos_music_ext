@@ -48,6 +48,9 @@ function stubEl() {
       return Array.from(this.innerHTML.matchAll(/<option value="([^"]*)"/g), (match) => ({ value: match[1] }));
     },
     focus() { document.activeElement = this; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    reportValidity() { return true; },
     // 测试用：重置标量状态但保留元素身份与监听器——app.js 在加载期把监听器
     // 绑到元素上，元素必须终身同一个对象（真实 DOM 亦如此），不能整体换新
     _resetState() {
@@ -3319,37 +3322,64 @@ test("公共歌单用户：切换保留草稿、仅提交修改用户、新用�
   await global.loadConfig();
 });
 
-test("QQ 日推只保存全局设置，可在公共歌单关闭且没有账号选择时填写", async () => {
+test("QQ 音乐新增歌单单独保存并刷新，保留每日30首", async () => {
   const key = "FNMUSIC_QQ_DAILY_BY_SCOPE";
-  const personal = {"user:a": {link: "https://y.qq.com/n/ryqq/playlist/123", attempts: 2}};
-  enqueue("/app/fnmusic-ext/api/config", {
-    schema: { FNMUSIC_PUBLIC_PLAYLISTS_BY_USER: {}, FNMUSIC_PUBLIC_PLAYLISTS_SYNC_ALL: {}, [key]: {} },
-    values: { FNMUSIC_QQ_DAILY_ENABLED: "true", [key]: JSON.stringify(personal) },
+  const configPath = "/app/fnmusic-ext/api/config";
+  const maintenancePath = "/app/fnmusic-ext/api/maintenance/qq-daily";
+  const daily = {link: "https://y.qq.com/n/ryqq/playlist/123", attempts: 5};
+  const record = {link: "https://y.qq.com/n/ryqq/playlist/456", attempts: 7};
+  enqueue(configPath, {
+    schema: {[key]: {}},
+    values: {FNMUSIC_QQ_DAILY_ENABLED: "true", [key]: JSON.stringify({all: daily})},
   });
-  enqueue("/app/fnmusic-ext/api/maintenance/music-users", {ok: true, users: []});
   await global.loadConfig();
-  assert.strictEqual(els.get("#public-users-panel").hidden, true);
-  assert.strictEqual(els.get("#qq-daily-settings").hidden, false);
+  const random = globalThis.crypto.getRandomValues;
+  globalThis.crypto.getRandomValues = (array) => array.fill(1);
+  try {
+    const scope = "playlist:" + "01".repeat(16);
+    enqueue(configPath, {values: {[key]: JSON.stringify({all: daily, [scope]: record})}});
+    enqueue(maintenancePath, {status: {name: "周末听歌", reason: "ready", attempts: 0, limit: 7}});
+    await els.get("#qq-playlist-add").dispatch("click");
+    assert.strictEqual(els.get("#qq-playlist-dialog").open, true);
+    assert.strictEqual(els.get("#qq-daily-link").value, "");
+    els.get("#qq-daily-link").value = record.link;
+    els.get("#qq-daily-attempts").value = "7";
+    await els.get("#qq-daily-refresh").dispatch("click");
+    const save = fetchCalls.find((call) => call.path === configPath && call.method === "PUT");
+    assert.deepStrictEqual(JSON.parse(JSON.parse(save.body).values[key]), {[scope]: record});
+    assert.deepStrictEqual(JSON.parse(fetchCalls.filter((call) => call.path === maintenancePath).at(-1).body),
+      {scope, refresh: true});
+    assert.deepStrictEqual(vm.runInThisContext("qqPlaylistRecords.all"), daily);
+  } finally {
+    globalThis.crypto.getRandomValues = random;
+  }
+});
 
-  const link = els.get("#qq-daily-link");
-  const attempts = els.get("#qq-daily-attempts");
-  assert.strictEqual(link.disabled, false);
-  assert.strictEqual(link.value, "");
-  assert.strictEqual(attempts.disabled, false);
-  assert.strictEqual(Number(attempts.value), 5);
-  assert.strictEqual(global.collectConfig()[key], undefined);
-  link.value = "https://y.qq.com/n/ryqq/playlist/456";
-  await link.dispatch("input");
-  attempts.value = "7";
-  await attempts.dispatch("input");
-  assert.ok(els.get("#save-bar").classList.contains("show"));
-  assert.ok(els.get("#qq-daily-refresh").disabled);
-  assert.ok(!fetchCalls.some((call) => call.path.endsWith("/api/config") && call.method === "PUT"));
-  assert.deepStrictEqual(JSON.parse(global.collectConfig()[key]), {
-    all: {link: link.value, attempts: 7},
+test("QQ 歌单行内开关只保存对应歌单，保留链接和每日尝试次数", async () => {
+  const key = "FNMUSIC_QQ_DAILY_BY_SCOPE";
+  const configPath = "/app/fnmusic-ext/api/config";
+  const scope = "playlist:" + "01".repeat(16);
+  const daily = {link: "https://y.qq.com/n/ryqq/playlist/123", attempts: 5};
+  const ordinary = {link: "https://y.qq.com/n/ryqq/playlist/456", attempts: 7};
+  const config = {all: daily, [scope]: ordinary};
+  enqueue(configPath, {
+    schema: {[key]: {}},
+    values: {FNMUSIC_QQ_DAILY_ENABLED: "true", [key]: JSON.stringify(config)},
   });
-  enqueue("/app/fnmusic-ext/api/config", { values: {} });
   await global.loadConfig();
+  const disabled = {...ordinary, enabled: false};
+  enqueue(configPath, {values: {[key]: JSON.stringify({...config, [scope]: disabled})}});
+  await global.setQqPlaylistEnabled(scope, false);
+  const save = fetchCalls.filter((call) => call.path === configPath && call.method === "PUT").at(-1);
+  assert.deepStrictEqual(JSON.parse(JSON.parse(save.body).values[key]), {[scope]: disabled});
+  assert.strictEqual(global.qqPlaylistEnabled(scope), false);
+  assert.strictEqual(global.qqPlaylistEnabled("all"), true);
+
+  enqueue(configPath, {values: {FNMUSIC_QQ_DAILY_ENABLED: "false"}});
+  await global.setQqPlaylistEnabled("all", false);
+  const dailySave = fetchCalls.filter((call) => call.path === configPath && call.method === "PUT").at(-1);
+  assert.deepStrictEqual(JSON.parse(dailySave.body).values, {FNMUSIC_QQ_DAILY_ENABLED: false});
+  assert.deepStrictEqual(vm.runInThisContext("qqPlaylistRecords.all"), daily);
 });
 
 test("QQ 日推：切换公共歌单的全员同步和账号不会改动链接或阻止刷新", async () => {
@@ -3369,6 +3399,7 @@ test("QQ 日推：切换公共歌单的全员同步和账号不会改动链接�
   const sync = els.get("#public-playlists-sync-all");
   sync.checked = true;
   await sync.dispatch("change");
+  global.openQqPlaylist("all");
   assert.strictEqual(els.get("#qq-daily-link").value, daily.link);
   assert.strictEqual(els.get("#qq-daily-refresh").disabled, false);
   assert.strictEqual(global.collectConfig()[key], undefined);

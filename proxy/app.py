@@ -5826,6 +5826,10 @@ def resolve_real_guid(candidate: str) -> str:
         return candidate
     if candidate in (qqdaily.FAKE_GUID, "track_" + qqdaily.FAKE_GUID):
         return qqdaily.GUID
+    if re.fullmatch(r"(?:track_)?[0-9a-f]{32}", candidate) and candidate.removeprefix("track_") not in _FAKE_GUID_REVERSE:
+        for scope in _qq_playlist_configs(include_disabled=True):
+            if qqdaily.is_playlist_scope(scope):
+                fake_official_guid(qqdaily.playlist_guid(scope))
     if candidate in _FAKE_GUID_REVERSE:
         return _FAKE_GUID_REVERSE[candidate]
     if candidate.startswith("track_") and len(candidate) > 6:
@@ -6894,49 +6898,78 @@ async def _fetch_qq_daily(playlist_id: str) -> dict:
     return response.json()
 
 
+async def _fetch_qq_playlist(identifier: str) -> dict:
+    client = get_lx_client(app)
+    path = f"/api/v1/public-playlists/{identifier}"
+    params = {"source": "tx"}
+    summary, tracks = await asyncio.gather(
+        client.get(path, params=params, timeout=12.0),
+        client.get(f"{path}/tracks", params=params, timeout=18.0),
+    )
+    summary.raise_for_status()
+    tracks.raise_for_status()
+    card = summary.json().get("data") or {}
+    return {"name": card.get("name"), "cover": card.get("cover_url"),
+            "tracks": tracks.json().get("data")}
+
+
 def _qq_daily_service() -> qqdaily.DailyPlaylist:
     service = getattr(app.state, "qq_daily_service", None)
     if service is None:
-        service = qqdaily.DailyPlaylist(_HOME, _fetch_qq_daily)
+        service = qqdaily.DailyPlaylist(_HOME, _fetch_qq_daily, fetch_playlist=_fetch_qq_playlist)
         app.state.qq_daily_service = service
     return service
 
 
-def _qq_daily_config() -> dict:
-    if not CONF.get("qq_daily_enabled"):
-        return {}
+def _qq_playlist_configs(*, include_disabled: bool = False) -> dict:
     try:
-        return qqdaily.parse_configs(CONF.get("qq_daily_by_scope", "")).get(qqdaily.GLOBAL_SCOPE, {})
+        configs = qqdaily.parse_configs(CONF.get("qq_daily_by_scope", ""))
     except ValueError:
         return {}
+    shared = {scope: config for scope, config in configs.items() if qqdaily.is_shared_scope(scope)}
+    if include_disabled:
+        return shared
+    return {
+        scope: config for scope, config in shared.items()
+        if (CONF.get("qq_daily_enabled") if scope == qqdaily.GLOBAL_SCOPE else config.get("enabled", True))
+    }
 
 
 def _qq_daily_snapshot() -> dict:
-    config = _qq_daily_config()
+    config = _qq_playlist_configs().get(qqdaily.GLOBAL_SCOPE)
     return _qq_daily_service().snapshot(qqdaily.GLOBAL_SCOPE, config) if config else {}
+
+
+def _qq_playlist_snapshot(guid: str) -> dict:
+    scope = qqdaily.playlist_scope(guid)
+    if scope == qqdaily.GLOBAL_SCOPE:
+        return _qq_daily_snapshot()
+    config = _qq_playlist_configs().get(scope)
+    return _qq_daily_service().snapshot(scope, config) if config else {}
 
 
 async def _qq_daily_scheduler() -> None:
     while True:
         delay = 15.0
         if CONF.get("lx_enabled"):
-            config = _qq_daily_config()
-            if config:
+            for scope, config in _qq_playlist_configs().items():
+                if _qq_playlist_configs().get(scope) != config:
+                    continue
                 try:
-                    status = await _qq_daily_service().refresh(qqdaily.GLOBAL_SCOPE, config)
+                    status = await _qq_daily_service().refresh(scope, config)
                     next_at = status.get("next_at")
                     if next_at is not None and not status.get("busy"):
                         delay = min(delay, max(1.0, next_at - time.time()))
                 except OSError as error:
-                    logger.warning("QQ daily state update failed: %s", type(error).__name__)
+                    logger.warning("QQ playlist state update failed: %s", type(error).__name__)
         await asyncio.sleep(delay)
 
 
-def _qq_daily_card(snapshot: dict, raw_guid: str = "") -> dict:
+def _qq_daily_card(snapshot: dict, raw_guid: str = "", *, guid: str = qqdaily.GUID) -> dict:
     timestamp = snapshot["updated_at"]
     card = _playlist_public_fields({
-        "guid": qqdaily.GUID, "name": qqdaily.NAME, "trackCount": len(snapshot["tracks"]),
-        "createdAt": timestamp, "updatedAt": timestamp,
+        "guid": guid, "name": snapshot.get("name") or qqdaily.NAME,
+        "trackCount": len(snapshot["tracks"]), "createdAt": timestamp, "updatedAt": timestamp,
     })
     return _align_playlist_card_guid(card, raw_guid)
 
@@ -6944,8 +6977,14 @@ def _qq_daily_card(snapshot: dict, raw_guid: str = "") -> dict:
 async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int, dict]:
     global _maintenance_task, _organize_task, _last_organize_job
     if method == "POST" and path == qqdaily.MAINTENANCE_PATH:
-        scope = qqdaily.GLOBAL_SCOPE
-        config = _qq_daily_config()
+        scope = body["scope"]
+        configs = _qq_playlist_configs(include_disabled=True)
+        if scope == qqdaily.LIST_SCOPE:
+            service = _qq_daily_service()
+            return 200, {"ok": True, "statuses": {
+                key: service.status(key, config) for key, config in configs.items()
+            }}
+        config = configs.get(scope)
         if not config:
             return 200, {"ok": True, "status": None}
         if body["refresh"] and not CONF.get("lx_enabled"):
@@ -11657,8 +11696,15 @@ def _local_online_metadata(request: Request, guid: str) -> dict:
     if meta:
         return meta
     if guid.startswith("online:lx:tx:"):
-        return next((row for row in _qq_daily_snapshot().get("tracks", [])
-                     if online_guid_from_item(row) == guid), {})
+        for row in _qq_daily_snapshot().get("tracks", []):
+            if online_guid_from_item(row) == guid:
+                return row
+        for scope, config in _qq_playlist_configs().items():
+            if qqdaily.is_playlist_scope(scope):
+                snapshot = _qq_daily_service().snapshot(scope, config)
+                for row in snapshot.get("tracks", []):
+                    if online_guid_from_item(row) == guid:
+                        return row
     return {}
 
 
@@ -13731,9 +13777,9 @@ async def static_cover(request: Request, subpath: str = ""):
         cand = re.sub(r"_w\d+$", "", cand)
         if cand:
             guid = resolve_real_guid(cand)
-    if guid == qqdaily.GUID:
+    if qqdaily.playlist_scope(guid):
         is_authed, _, auth_resp = await _probe_upstream_auth(request, get_upstream_client(request.app))
-        snapshot = _qq_daily_snapshot() if is_authed else {}
+        snapshot = _qq_playlist_snapshot(guid) if is_authed else {}
         if not snapshot:
             return auth_resp or Response(status_code=404, headers={"Cache-Control": "private, no-store"})
         response = await _playlist_cover_response(request, guid, [], snapshot.get("cover") or "")
@@ -15042,7 +15088,7 @@ async def playlist_add_track(request: Request):
         return await forward_to_upstream(request, upstream_client)
 
     playlist_guid = resolve_real_guid(playlist_guid)
-    if playlist_guid == qqdaily.GUID or pubpl.is_public_playlist_guid(playlist_guid):
+    if qqdaily.playlist_scope(playlist_guid) or pubpl.is_public_playlist_guid(playlist_guid):
         return JSONResponse(content={"code": 0, "msg": "ok", "data": None})
     if dailyrec.is_recommend_playlist_guid(playlist_guid):
         # 推荐歌单是按天重建的虚拟歌单，保持只读：吸收请求，避免伪装 id 直达官方被拒
@@ -15130,7 +15176,7 @@ async def playlist_remove_track(request: Request):
         return await forward_to_upstream(request, upstream_client)
 
     playlist_guid = resolve_real_guid(playlist_guid)
-    if playlist_guid == qqdaily.GUID or pubpl.is_public_playlist_guid(playlist_guid):
+    if qqdaily.playlist_scope(playlist_guid) or pubpl.is_public_playlist_guid(playlist_guid):
         return JSONResponse(content={"code": 0, "msg": "ok", "data": None})
     if dailyrec.is_recommend_playlist_guid(playlist_guid):
         return JSONResponse(content={"code": 0, "msg": "", "data": None})
@@ -15187,7 +15233,7 @@ async def playlist_delete(request: Request):
     except Exception:
         _body = {}
     _pl_guid = str(_body.get("guid") or "").strip() if isinstance(_body, dict) else ""
-    if resolve_real_guid(_pl_guid) == qqdaily.GUID or pubpl.is_public_playlist_guid(resolve_real_guid(_pl_guid)):
+    if qqdaily.playlist_scope(resolve_real_guid(_pl_guid)) or pubpl.is_public_playlist_guid(resolve_real_guid(_pl_guid)):
         return JSONResponse(content={"code": 0, "msg": "ok", "data": None})
     if dailyrec.online_playlist_kind(resolve_real_guid(_pl_guid)) == "liked":
         return JSONResponse(content={"code": 0, "msg": "ok", "data": None})
@@ -15261,8 +15307,13 @@ async def playlist_list(request: Request):
     kinds = _recommend_injectable_kinds(user_guid)
     nm_on = _netease_account_playlist_allowed(user_guid)
     public_on = bool(CONF.get("public_playlists_enabled"))
-    qq_daily = _qq_daily_snapshot()
-    if not kinds and not nm_on and not public_on and not qq_daily:
+    qq_cards = []
+    for scope, config in _qq_playlist_configs().items():
+        guid = qqdaily.playlist_guid(scope)
+        snapshot = _qq_daily_service().snapshot(scope, config)
+        if snapshot:
+            qq_cards.append(_qq_daily_card(snapshot, guid=guid))
+    if not kinds and not nm_on and not public_on and not qq_cards:
         # 两个推荐开关全关（或 shared 会话无任何可注入类型）且账号歌单关闭：不注入
         data = envelope.get("data")
         if isinstance(data, dict) and isinstance(data.get("list"), list):
@@ -15296,8 +15347,7 @@ async def playlist_list(request: Request):
         recs.append(rec)
         if kind == "liked" and tracks:
             consumed_liked = bundle
-    if qq_daily:
-        recs.append(_qq_daily_card(qq_daily))
+    recs.extend(qq_cards)
     public_cards: list[dict] = []
     if public_on:
         try:
@@ -15372,12 +15422,12 @@ def _public_playlist_show_source(user_guid: str, entry: dict) -> bool:
 async def playlist_detail(request: Request):
     raw_guid = str(request.query_params.get("guid") or "").strip()
     guid = resolve_real_guid(raw_guid)
-    if guid == qqdaily.GUID:
+    if qqdaily.playlist_scope(guid):
         is_authed, _, auth_resp = await _probe_upstream_auth(request, get_upstream_client(request.app))
-        snapshot = _qq_daily_snapshot() if is_authed else {}
+        snapshot = _qq_playlist_snapshot(guid) if is_authed else {}
         if not snapshot:
             return auth_resp or JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
-        return JSONResponse(content={"code": 0, "msg": "ok", "data": _qq_daily_card(snapshot, raw_guid)})
+        return JSONResponse(content={"code": 0, "msg": "ok", "data": _qq_daily_card(snapshot, raw_guid, guid=guid)})
     public_entry = pubpl.entry_from_guid(guid) or pubpl.entry_from_guid(resolve_real_guid(guid))
     if public_entry:
         is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, get_upstream_client(request.app))
@@ -15468,14 +15518,14 @@ async def playlist_batch_detail(request: Request):
             for g in guids
         ) if pid
     ]
-    qq_requested = qqdaily.GUID in guids
+    qq_requested = [g for g in dict.fromkeys(guids) if qqdaily.playlist_scope(g)]
     if not recommend_ids and not public_ids and not nm_ids and not qq_requested and not plt_dir_has_data():
         return await forward_to_upstream(request, get_upstream_client(request.app))
 
     upstream_client = get_upstream_client(request.app)
     rest = [
         g for g in guids
-        if g != qqdaily.GUID and not dailyrec.is_recommend_playlist_guid(g)
+        if not qqdaily.playlist_scope(g) and not dailyrec.is_recommend_playlist_guid(g)
         and not pubpl.is_public_playlist_guid(resolve_real_guid(g))
         and not nmpl.is_nm_playlist_guid(resolve_real_guid(g))
     ]
@@ -15513,10 +15563,11 @@ async def playlist_batch_detail(request: Request):
                     tc = it.get("trackCount")
                     it["trackCount"] = (tc if isinstance(tc, int) else 0) + extra
     recs: list[dict] = []
-    if qq_requested and is_authed:
-        snapshot = _qq_daily_snapshot()
-        if snapshot:
-            recs.append(_qq_daily_card(snapshot, requested_by_real[qqdaily.GUID]))
+    if is_authed:
+        for guid in qq_requested:
+            snapshot = _qq_playlist_snapshot(guid)
+            if snapshot:
+                recs.append(_qq_daily_card(snapshot, requested_by_real[guid], guid=guid))
     consumed_liked = []
     for g in recommend_ids:
         kind = dailyrec.online_playlist_kind(g) or "daily"
@@ -15564,9 +15615,9 @@ async def playlist_track_list(request: Request):
         or ""
     ).strip()
     guid = resolve_real_guid(guid)
-    if guid == qqdaily.GUID:
+    if qqdaily.playlist_scope(guid):
         is_authed, user_guid, auth_resp = await _probe_upstream_auth(request, get_upstream_client(request.app))
-        snapshot = _qq_daily_snapshot() if is_authed else {}
+        snapshot = _qq_playlist_snapshot(guid) if is_authed else {}
         if not snapshot:
             return auth_resp or JSONResponse(content={"code": -1, "msg": "playlist not found", "data": None})
         tracks = dailyrec.stamp_playlist_tracks(
