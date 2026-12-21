@@ -521,10 +521,13 @@ def test_play_history_needle_and_range_head(env):
         }]}, f, ensure_ascii=False)
     with TestClient(app) as client:
         head = client.head(f"/music/api/v1/track/stream?guid={GUID_KUWO}")
+        first = client.get(f"/music/api/v1/track/stream?guid={GUID_KUWO}",
+                           headers={"Range": "bytes=0-99"})
         rng = client.get(f"/music/api/v1/track/stream?guid={GUID_KUWO}",
                          headers={"Range": "bytes=100-"})
     assert head.status_code == 200
     assert head.headers["content-length"] == str(len(wav_bytes))
+    assert first.status_code == 206 and first.content == wav_bytes[:100]
     assert rng.status_code == 206
     assert rng.content == wav_bytes[100:]
     assert env["musicdl"] == [] and env["musicbox"] == []
@@ -1126,8 +1129,8 @@ def test_local_layout_range_reset_when_library_becomes_unavailable(env, failure)
         assert [c for c in env["musicdl"] if c["path"] == "/stream"][0]["range"] is None
         env["musicdl"].clear()
         seek = client.get("/music/api/v1/track/stream", params={"guid": GUID_KUWO},
-                          headers={"Range": "bytes=50-"})
+                          headers={"Range": "bytes=50-", "If-Range": response.headers["etag"]})
         # Once playback falls back online, subsequent seeks keep that representation.
         assert seek.status_code == 206 and seek.content == ONLINE_MP3[50:]
-        assert [c["range"] for c in env["musicdl"] if c["path"] == "/stream"] == ["bytes=50-"]
+        assert not [c for c in env["musicdl"] if c["path"] == "/stream"]
         assert appmod._sanitize_stale_local_range(GUID_KUWO, "bytes=50-") == "bytes=50-"

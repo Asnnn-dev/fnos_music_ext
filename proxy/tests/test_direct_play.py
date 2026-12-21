@@ -504,8 +504,8 @@ async def test_generation_change_prevents_stale_publication(monkeypatch):
 async def test_policy_relayed_range_continues_through_nas_instead_of_409(monkeypatch):
     """被「允许 HTTP」改道的客户端按「直连关闭」处理续传。
 
-    首播走 NAS 中转；续传记录过期后（长时间暂停）非零 Range 仍走中转，
-    不再解析直链，也不返回 409。没有改道登记的客户端仍按直连规则拒绝。
+    首播走 NAS 中转；续播身份丢失后从零开始中转，
+    不再解析直链。没有改道登记的客户端仍按直连规则拒绝。
     """
     configure_http_target(monkeypatch)
     monkeypatch.setattr(proxy_app, "_ONLINE_PLAYBACK", OrderedDict())
@@ -550,13 +550,13 @@ async def test_policy_relayed_range_continues_through_nas_instead_of_409(monkeyp
     assert (await proxy_app.stream_track(make_request(), guid)).status_code == 200
     assert opened == [(guid, None)] and resolved == [guid]
 
-    # 长时间暂停：在线播放的续传记录已过期
+    # 模拟进程内续播身份丢失，不能继续使用原字节偏移。
     monkeypatch.setattr(proxy_app, "_ONLINE_PLAYBACK", OrderedDict())
     ranged = await proxy_app.stream_track(make_request(headers={"Range": "bytes=100-"}), guid)
-    assert ranged.status_code == 206
-    assert opened[-1] == (guid, "bytes=100-")
+    assert ranged.status_code == 200
+    assert opened[-1] == (guid, None)
     assert resolved == [guid]
-    assert delivered == [None, "bytes=100-"]
+    assert delivered == [None, None]
 
     # 对照：另一个客户端没有改道登记，直连开启时无续传身份仍被拒绝
     other = make_request(headers={"Range": "bytes=100-", "Cookie": "session=other"})
@@ -566,7 +566,7 @@ async def test_policy_relayed_range_continues_through_nas_instead_of_409(monkeyp
 
 @pytest.mark.asyncio
 async def test_policy_relayed_range_reads_local_file_instead_of_409(monkeypatch, tmp_path):
-    """改道期间曲库文件已出现：续传记录过期后，非零 Range 读本地文件而不是 409。"""
+    """改道后出现本地文件且续播身份未知：从零播放本地文件。"""
     configure_http_target(monkeypatch)
     monkeypatch.setattr(proxy_app, "_ONLINE_PLAYBACK", OrderedDict())
     guid = "online:lx:kg:1"
@@ -579,19 +579,19 @@ async def test_policy_relayed_range_reads_local_file_instead_of_409(monkeypatch,
 
     served = []
 
-    async def serve_local(_guid, _local, range_header):
+    async def serve_local(_guid, _local, range_header, **kwargs):
         served.append(range_header)
-        return proxy_app.Response(status_code=206)
+        return proxy_app.Response(status_code=200)
 
     monkeypatch.setattr(proxy_app, "resolve_local_play", local_hit)
     monkeypatch.setattr(proxy_app, "_serve_local_stream", serve_local)
     ranged = await proxy_app.stream_track(make_request(headers={"Range": "bytes=100-"}), guid)
-    assert ranged.status_code == 206
-    assert served == ["bytes=100-"]
+    assert ranged.status_code == 200
+    assert served == [None]
     # 对照：另一个客户端没有改道登记，本地文件没有指纹记录时仍被拒绝
     other = make_request(headers={"Range": "bytes=100-", "Cookie": "session=other"})
     assert (await proxy_app.stream_track(other, guid)).status_code == 409
-    assert served == ["bytes=100-"]
+    assert served == [None]
 
 
 def test_policy_relay_registry_slides_expires_and_is_bounded(monkeypatch):

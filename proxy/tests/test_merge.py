@@ -16,7 +16,7 @@ from proxy.app import (
 )
 
 
-def _assert_playback_metadata_shape(data: dict, guid: str) -> None:
+def _assert_playback_metadata_shape(data: dict, guid: str, *, verified: bool = True) -> None:
     """飞牛 _h()：data.track.genres.join / album 对象 / artists 列表，缺一即跳过播放。"""
     track = data["track"]
     assert track["guid"] in (guid, fake_official_guid(guid))
@@ -26,7 +26,9 @@ def _assert_playback_metadata_shape(data: dict, guid: str) -> None:
     assert isinstance(track["album"], dict)
     assert "name" in track["album"]
     spec = data["audioSpec"]
-    assert spec.get("format")
+    assert bool(spec.get("format")) is verified
+    if not verified:
+        assert spec["size"] == 0
     assert "channel" not in spec  # Unknown source specs must not be fabricated.
     assert "size" in spec
 
@@ -148,6 +150,10 @@ def test_search_track_merge_success(caplog):
         return httpx.Response(200, json=data)
 
     def musicbox_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/song/228908/url":
+            return httpx.Response(200, json={"ok": True, "data": {
+                "code": 200, "url": "https://audio.test/228908.flac", "type": "flac", "size": 28_000_000,
+            }})
         data = {
             "ok": True,
             "data": [
@@ -197,6 +203,7 @@ def test_search_track_merge_success(caplog):
         assert items[1]["durationMs"] == 269000
         assert items[1]["codec"] == "flac"
         assert items[1]["format"] == "flac"
+        assert items[1]["audioSpec"]["size"] == 28_000_000
         assert items[1]["is_online"] is True
         assert items[1]["artists"][0]["name"] == "周杰伦"
         assert res_json["data"]["total"] == 2
@@ -269,6 +276,10 @@ def test_search_track_preserves_lossless_and_common_formats():
         )
 
     def musicbox_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/song/flac1/url":
+            return httpx.Response(200, json={"ok": True, "data": {
+                "code": 200, "url": "https://audio.test/flac1.flac", "type": "flac",
+            }})
         return httpx.Response(
             200,
             json={
@@ -287,6 +298,9 @@ def test_search_track_preserves_lossless_and_common_formats():
         )
 
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/info":
+            ext = {"migu:m4a1": "aac", "kuwo:wav1": "wav"}.get(request.url.params.get("id"))
+            return httpx.Response(200, json={"ok": True, "ext": ext, "file_size": 3_000_000})
         return httpx.Response(
             200,
             json={
@@ -379,7 +393,7 @@ def test_search_track_merges_when_upstream_data_null_list_missing():
         items = resp.json()["data"]["list"]
         assert len(items) == 1
         assert items[0]["guid"] == fake_official_guid("online:netease:1")
-        assert items[0]["format"] == "flac"
+        assert items[0]["format"] == "" and items[0]["audioSpec"]["size"] == 0
 
 
 def test_metadata_uses_source_ext_not_forced_mp3():
@@ -705,22 +719,21 @@ def test_stream_online_guid_existing_cache_no_part():
             assert f.read() == existing_content
 
 
-def test_stream_online_guid_nonzero_range_no_cache():
-    """Range 从非 0 开始时不落盘，只转发。"""
-    partial_content = b"PARTIAL_STREAM_DATA"
+def test_stream_online_guid_nonzero_range_without_binding_restarts():
+    """未绑定的非零 Range 整轨重起播，避免复用旧字节偏移。"""
+    complete = b"COMPLETE_STREAM_DATA"
 
     def upstream_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500)
 
     def musicdl_handler(request: httpx.Request) -> httpx.Response:
-        assert request.headers.get("range") == "bytes=100-119"
+        assert request.headers.get("range") is None
         return httpx.Response(
-            206,
-            content=partial_content,
+            200,
+            content=complete,
             headers={
                 "Content-Type": "audio/mpeg",
-                "Content-Range": "bytes 100-119/1000",
-                "Content-Length": str(len(partial_content)),
+                "ETag": '"complete-audio"',
                 "Accept-Ranges": "bytes",
             },
         )
@@ -737,15 +750,8 @@ def test_stream_online_guid_nonzero_range_no_cache():
             "/music/api/v1/track/stream?guid=online:kuwo:228908",
             headers={"Range": "bytes=100-119"},
         )
-        assert resp.status_code == 206
-        assert resp.content == partial_content
-        assert resp.headers.get("content-range") == "bytes 100-119/1000"
-
-        # 断言没有落盘
-        cache_file = os.path.join(CONF["cache_dir"], "online_kuwo_228908.mp3")
-        assert not os.path.exists(cache_file)
-        assert not os.path.exists(os.path.join(CONF["library_dir"], "unknown.mp3"))
-        assert not os.path.exists(os.path.join(CONF["library_dir"], "unknown - 228908.mp3"))
+        assert resp.status_code == 200 and resp.content == complete
+        assert "content-range" not in resp.headers
 
 
 def test_stream_online_guid_unavailable_404():
@@ -908,7 +914,7 @@ def test_online_lyrics_and_metadata_musicdl_error():
         resp2 = client.get("/music/api/v1/track/metadata?guid=online:kuwo:err")
         assert resp2.status_code == 200
         # /info 失败也必须给出 _h() 可解构的 stub，否则播放器抛错后直接跳过、永不请求 stream
-        _assert_playback_metadata_shape(resp2.json()["data"], guid="online:kuwo:err")
+        _assert_playback_metadata_shape(resp2.json()["data"], guid="online:kuwo:err", verified=False)
 
 
 def test_lyric_cache_hit_skips_musicdl():
@@ -2601,6 +2607,8 @@ def _deep_page_handlers(pool_size: int, offsets_seen: list):
         if request.url.path == "/api/v1/songs/detail":
             # 详情（补封面）请求：返回同池数据，不计入 offset 统计
             return httpx.Response(200, json={"ok": True, "data": pool})
+        if request.url.path != "/api/v1/search":
+            return httpx.Response(404)
         offset = int(request.url.params.get("offset") or 0)
         limit = int(request.url.params.get("limit") or 50)
         offsets_seen.append(offset)

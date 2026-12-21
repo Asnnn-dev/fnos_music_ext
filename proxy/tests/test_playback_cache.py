@@ -581,3 +581,61 @@ async def test_sweep_stops_when_root_changes(tmp_path):
     result = await pc.sweep(str(root), None, manual=True, should_continue=root_changed)
     assert result.removed_entries == 0
     assert path.exists()
+
+
+@pytest.mark.anyio
+async def test_sweep_restores_private_modes_left_by_older_installers(tmp_path):
+    root = tmp_path / "cache"
+    root.mkdir()
+    candidate = _publish_rolling(root, "online_kuwo_123.mp3", size=2 * 1024 * 1024,
+                                 completed_ns=1000, last_used_ns=1000)
+    private = [root / pc.GC_DIR / pc.META_DIR, root / pc.GC_DIR / pc.TRASH_DIR, root / pc.GC_DIR]
+    for path in private:
+        path.chmod(0o770)
+
+    result = await pc.sweep(str(root), _policy(max_mb=1), now_ns=2000)
+    assert result.removed_entries == 1
+    assert not candidate.exists()
+    assert all(path.stat().st_mode & 0o777 == 0o700 for path in private)
+
+    (root / pc.GC_DIR).chmod(0o777)
+    with pytest.raises(ValueError, match="unsafe playback cache metadata directory"):
+        await pc.sweep(str(root), _policy(max_mb=1), now_ns=2000)
+
+
+def test_legacy_cache_library_check_uses_existing_read_lease(monkeypatch):
+    from contextlib import contextmanager
+    from proxy import app, maintenance
+
+    leased = False
+
+    @contextmanager
+    def read():
+        nonlocal leased
+        leased = True
+        try:
+            yield
+        finally:
+            leased = False
+
+    def snapshot(runtime):
+        assert leased and runtime is app
+        return {"/library/song.flac"}, None
+
+    monkeypatch.setattr(app, "_musicdb_privileged_read", read)
+    monkeypatch.setattr(maintenance, "_db_paths", snapshot)
+    assert app._official_library_paths() == {"/library/song.flac"}
+    assert not leased
+
+
+@pytest.mark.anyio
+async def test_recorded_rolling_audio_is_not_removed_when_it_is_referenced(tmp_path):
+    indexed = _publish_rolling(tmp_path, "online_kuwo_indexed.flac")
+    referred = _publish_rolling(tmp_path, "online_kuwo_referred.flac")
+    free = _publish_rolling(tmp_path, "online_kuwo_free.flac")
+    (tmp_path / "referred.ref").write_text(str(referred.with_suffix("")), encoding="utf-8")
+    result = await pc.sweep(str(tmp_path), None, manual=True,
+                            official_paths_provider=lambda: {str(indexed)})
+    assert result.removed_entries == 1 and result.skipped_unsafe == 2
+    assert indexed.is_file() and referred.is_file()
+    assert not free.exists()

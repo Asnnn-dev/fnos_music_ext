@@ -73,6 +73,7 @@ _META_LOCK = threading.RLock()
 _PINS: dict[str, int] = {}
 _PIN_EXPIRES: dict[str, float] = {}
 _IDLE: dict[str, float] = {}
+_RESUME_FILES: dict[tuple[str, str], str] = {}
 _RELEASE_HOOK = None
 
 
@@ -146,6 +147,20 @@ def _atomic_write_json(path: str, data: dict) -> None:
                 pass
 
 
+def _verify_private_dir(path: str) -> None:
+    with _directory(path) as fd:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise ValueError("unsafe playback cache metadata directory owner")
+        # Older installers applied 0770 recursively, including service-owned
+        # private directories. Restore that exact layout before reading records.
+        if stat.S_IMODE(st.st_mode) == 0o770:
+            os.fchmod(fd, 0o700)
+            st = os.fstat(fd)
+        if st.st_mode & 0o022:
+            raise ValueError("unsafe playback cache metadata directory")
+
+
 def _ensure_layout(root: str) -> tuple[str, str, str]:
     """创建或打开私有元数据区，返回 (gc, meta, trash) 三个目录。"""
     root = _absolute(root)
@@ -159,11 +174,8 @@ def _ensure_layout(root: str) -> tuple[str, str, str]:
             os.mkdir(GC_DIR, 0o700, dir_fd=parent)
         except FileExistsError:
             pass
-        gc_stat = os.stat(GC_DIR, dir_fd=parent, follow_symlinks=False)
-        if (not stat.S_ISDIR(gc_stat.st_mode) or gc_stat.st_uid != os.geteuid()
-                or gc_stat.st_mode & 0o022):
-            raise ValueError("unsafe playback cache metadata directory")
     gc_path = os.path.join(root, GC_DIR)
+    _verify_private_dir(gc_path)
     meta_path = os.path.join(gc_path, META_DIR)
     trash_path = os.path.join(gc_path, TRASH_DIR)
     for path in (meta_path, trash_path):
@@ -171,10 +183,7 @@ def _ensure_layout(root: str) -> tuple[str, str, str]:
             os.mkdir(path, 0o700)
         except FileExistsError:
             pass
-        st = _stat(path)
-        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
-                or st.st_mode & 0o022):
-            raise ValueError("unsafe playback cache metadata subdirectory")
+        _verify_private_dir(path)
     return gc_path, meta_path, trash_path
 
 
@@ -304,7 +313,7 @@ def _rolling_candidate(root: str, name: str, st, meta_dir: str,
         completed_ns=record["completed_ns"] if record else st.st_mtime_ns,
         last_used_ns=record["last_used_ns"] if record else st.st_mtime_ns,
         identity=[list(identity)], members=((name, identity),), legacy=legacy,
-        unsafe="referenced or unverifiable .ref" if legacy and referenced else "",
+        unsafe="referenced or unverifiable .ref" if referenced else "",
     )
 
 
@@ -424,7 +433,19 @@ def is_protected(rel: str) -> bool:
     with _META_LOCK:
         _prune_protection()
         key = _key(rel)
-        return _PINS.get(key, 0) > 0 or _IDLE.get(key, 0) > time.monotonic()
+        return (_PINS.get(key, 0) > 0 or _IDLE.get(key, 0) > time.monotonic()
+                or key in _RESUME_FILES.values())
+
+
+def retain_for_resume(binding: str, version: str, rel: str) -> None:
+    """Protect a file for as long as its playback version can still be selected."""
+    with _META_LOCK:
+        _RESUME_FILES[binding, version] = _key(rel)
+
+
+def release_resume(binding: str, version: str) -> None:
+    with _META_LOCK:
+        _RESUME_FILES.pop((binding, version), None)
 
 
 def pin(rel: str):
@@ -522,9 +543,10 @@ def record_use(root: str, rel: str) -> None:
         logger.debug("playback cache use mark failed: %s", rel, exc_info=True)
 
 
-def protect_response(response, root: str, rel: str):
+def protect_response(response, root: str, rel: str, *, release=None):
     """在响应真正发送期间保护缓存，首个非空媒体块后刷新使用时间。"""
-    release = pin(rel)
+    if release is None:
+        release = pin(rel)
     original = response.body_iterator
 
     async def guarded():
@@ -774,17 +796,20 @@ async def sweep(root: str, policy, *, manual: bool = False, forbidden_roots=(),
     await asyncio.to_thread(_retry_trash, trash_dir, result)
 
     candidates = await asyncio.to_thread(_scan, root)
-    legacy = [candidate for candidate in candidates if candidate.legacy]
+    needs_library_check = [
+        candidate for candidate in candidates
+        if not candidate.unsafe and (
+            candidate.legacy or (official_paths_provider is not None and candidate.kind == ROLLING)
+        )
+    ]
     official_paths = None
-    if legacy:
+    if needs_library_check:
         official_paths = await asyncio.to_thread(_official_paths, official_paths_provider)
-        if official_paths is None:
-            for candidate in legacy:
+        for candidate in needs_library_check:
+            if official_paths is None:
                 candidate.unsafe = "official library state unavailable"
-        else:
-            for candidate in legacy:
-                if candidate.path in official_paths:
-                    candidate.unsafe = "present in official library"
+            elif candidate.path in official_paths:
+                candidate.unsafe = "present in official library"
     safe = [candidate for candidate in candidates if not candidate.unsafe]
     result.skipped_unsafe += len(candidates) - len(safe)
     for candidate in candidates:

@@ -37,9 +37,7 @@ async def test_musicdl_timeout_retries_once_then_streams(monkeypatch):
         attempts.append(guid)
         if len(attempts) == 1:
             raise asyncio.TimeoutError
-        async def chunks():
-            yield b"audio-bytes"
-        return (httpx.Response(200, content=b"audio-bytes"), None, "mp3", None, chunks(), b"audio-bytes")
+        return (httpx.Response(200, content=b"audio-bytes"), None, "mp3", None, None, b"")
 
     _patch_common(monkeypatch, opener)
     response = await proxy.stream_track(_request("online:kuwo:123"))

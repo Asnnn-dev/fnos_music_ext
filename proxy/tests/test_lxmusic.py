@@ -617,11 +617,11 @@ def test_stream_track_lx_direct_stream_and_cache(monkeypatch, tmp_path):
         with open(saved_file, "rb") as f:
             assert f.read() == audio_content
 
-        # 续播走在线原始表示；无区间的新起播仍优先读取本地文件。
+        # 无强版本标识的 CDN 用完整起播副本续播；新起播仍优先读取曲库。
         resp2 = client.get(f"/music/api/v1/track/stream?guid={guid}", headers={"Range": "bytes=0-9"})
         assert resp2.status_code == 206
         assert resp2.content == audio_content[:10]
-        assert remote_ranges[-1] == "bytes=0-9"
+        assert remote_ranges == [None]
         request_count = len(remote_ranges)
         restarted = client.get(f"/music/api/v1/track/stream?guid={guid}")
         assert restarted.status_code == 200 and restarted.content == audio_content

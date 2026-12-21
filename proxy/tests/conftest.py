@@ -42,6 +42,7 @@ def _isolate_online_playback(monkeypatch):
     from proxy import app as pa
 
     monkeypatch.setattr(pa, "_ONLINE_PLAYBACK", OrderedDict())
+    monkeypatch.setattr(pa.pbc, "_RESUME_FILES", {})
 
 
 @pytest.fixture(scope="session", autouse=True)

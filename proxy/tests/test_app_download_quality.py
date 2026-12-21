@@ -245,7 +245,8 @@ async def test_download_requires_complete_representation_and_valid_lossless(
     monkeypatch.setattr(appmod, 'resolve_local_play', _async_none)
     monkeypatch.setattr(appmod, '_source_enabled', lambda *args: True)
     monkeypatch.setattr(appmod, '_open_online_stream', stream)
-    async def check_download(path):
+    async def check_download(path, *, repair_tail):
+        assert repair_tail
         return decode_ok, 'ok' if decode_ok else 'decode_error'
     monkeypatch.setattr(appmod, '_dl_check_audio_file', check_download)
     task = {'guid': 'online:lx:kw:COMPLETE', 'quality': 'lossless', 'downloadId': 'complete'}
