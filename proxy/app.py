@@ -5866,7 +5866,7 @@ def _display_track_match_key(track: dict, title: str) -> tuple[str, frozenset[st
     names = track.get("artists")
     names = [_person_name(name) for name in names] if isinstance(names, list) else []
     artists = "\x1f".join(filter(None, names)) or _person_name(track.get("artist"))
-    return localmatch.title_key(strip_source_tag(title)), localmatch.split_artist_set(artists)
+    return localmatch.song_title_key(strip_source_tag(title)), localmatch.split_artist_set(artists)
 
 
 def disguise_client_json(obj, *, user_guid: str = "", search_result: bool = False):
@@ -11002,12 +11002,12 @@ def _guid_by_normalized_tags(con: sqlite3.Connection, title: str, artist: str, a
         from . import localmatch
     except ImportError:
         import localmatch
-    needle_title = localmatch.title_key(title)
+    needle_title = localmatch.song_title_key(title)
     needle_artists = localmatch.split_artist_set(artist)
     if not needle_title or not needle_artists:
         return None
     try:
-        con.create_function("local_title", 1, localmatch.title_key, deterministic=True)
+        con.create_function("local_title", 1, localmatch.song_title_key, deterministic=True)
         rows = con.execute(localmatch._CANDIDATE_SQL, (needle_title,)).fetchall()
     except sqlite3.Error as exc:
         logger.debug("official bind normalized lookup unavailable: %s", type(exc).__name__)
@@ -11015,7 +11015,7 @@ def _guid_by_normalized_tags(con: sqlite3.Connection, title: str, artist: str, a
     album_norm = localmatch.normalize_text(album)
     verified = []
     for row in rows:
-        if localmatch.title_key(row[2] or "") != needle_title:
+        if localmatch.song_title_key(row[2] or "") != needle_title:
             continue
         if localmatch.split_artist_set(row[8] or "") != needle_artists:
             continue
@@ -12142,7 +12142,7 @@ async def resolve_local_play(request: Request, guid: str, *, probe: bool = True)
         folder = CONF.get("online_library_dir")
         cue_matches = await asyncio.to_thread(
             localmatch.confirmed_cue_tracks, db_path,
-            {guid: (localmatch.title_key(title), localmatch.split_artist_set(artist), album, duration)},
+            {guid: (localmatch.song_title_key(title), localmatch.split_artist_set(artist), album, duration)},
             accepts_path=(lambda path: _within_dir(path, folder)) if folder else None,
         )
         match = cue_matches.get(guid)

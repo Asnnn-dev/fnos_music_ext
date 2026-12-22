@@ -38,6 +38,7 @@ _PROBE_OK: dict[tuple[str, int, float], dict] = {}
 _ARTIST_SPLIT_RE = re.compile(
     r"[/、，,;；|]| feat\. | ft\. | featuring | with ", re.IGNORECASE)
 _WS_RE = re.compile(r"\s+")
+_PAREN_SPACING = re.compile(r" *([()]) *")
 _DB_ARTIST_SEP = "\x1f"   # GROUP_CONCAT 分隔符（与官方库读取口径一致）
 
 
@@ -49,6 +50,10 @@ def normalize_text(value: str) -> str:
 
 def title_key(value: str) -> str:
     return normalize_text(value)
+
+
+def song_title_key(value: str) -> str:
+    return _PAREN_SPACING.sub(r"\1", title_key(value))
 
 
 def split_artist_set(value: str) -> frozenset[str]:
@@ -108,7 +113,7 @@ def _select_candidate(rows: list[dict], needle_title: str, needle_artists: froze
     """Python 侧精确复核（规范化相等 + 完整歌手集合），再按专辑优先/ID 降序选择。"""
     verified: list[dict] = []
     for row in rows:
-        if title_key(row.get("title") or "") != needle_title:
+        if song_title_key(row.get("title") or "") != needle_title:
             continue
         if split_artist_set(row.get("artist_values") or "") != needle_artists:
             continue
@@ -151,13 +156,13 @@ def resolve_in_library(db_path: str, title: str, artist: str, album: str = "") -
         return None
     if not db_path:
         raise sqlite3.OperationalError("library unavailable")
-    needle_title = title_key(title_s)
+    needle_title = song_title_key(title_s)
     needle_artists = split_artist_set(artist)
     if not needle_artists:
         return None
     with musicdb.privileged_read(), closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)) as con:
         con.row_factory = sqlite3.Row
-        con.create_function("local_title", 1, title_key, deterministic=True)
+        con.create_function("local_title", 1, song_title_key, deterministic=True)
         rows = [dict(row) for row in con.execute(_CANDIDATE_SQL, (needle_title,))]
     # Check actual playback access as the service user, after releasing the read lease.
     with musicdb.as_service_user():
@@ -174,7 +179,7 @@ def readable_library_tracks(
     titles = {title for title, _ in wanted}
     try:
         with musicdb.privileged_read(), closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.2)) as con:
-            con.create_function("wanted_title", 1, lambda value: title_key(value) in titles, deterministic=True)
+            con.create_function("wanted_title", 1, lambda value: song_title_key(value) in titles, deterministic=True)
             rows = con.execute(_DISPLAY_CANDIDATE_SQL).fetchall()
     except sqlite3.Error as exc:
         logger.debug("library display match unavailable: %s", type(exc).__name__)
@@ -183,7 +188,7 @@ def readable_library_tracks(
     found = set()
     with musicdb.as_service_user():
         for title, artists, path in rows:
-            key = (title_key(title), split_artist_set(artists))
+            key = (song_title_key(title), split_artist_set(artists))
             if (key in wanted and key not in found and path
                     and (accepts_path is None or accepts_path(path)) and _readable_audio_file(path)):
                 found.add(key)
@@ -213,7 +218,7 @@ def confirmed_cue_tracks(
     try:
         with musicdb.privileged_read(), closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.2)) as con:
             con.row_factory = sqlite3.Row
-            con.create_function("wanted_title", 1, lambda value: title_key(value) in titles, deterministic=True)
+            con.create_function("wanted_title", 1, lambda value: song_title_key(value) in titles, deterministic=True)
             rows = con.execute(_CUE_CANDIDATE_SQL).fetchall()
     except sqlite3.Error:
         return {}
@@ -224,7 +229,7 @@ def confirmed_cue_tracks(
             matches = {}
             for row in rows:
                 duration_ms = row["duration_ms"]
-                if (title_key(row["title"]) != title or split_artist_set(row["artist_values"]) != artists
+                if (song_title_key(row["title"]) != title or split_artist_set(row["artist_values"]) != artists
                         or not album or _cue_album_key(row["album"]) != album
                         or not isinstance(duration_ms, (int, float))
                         or duration_ms <= 0 or abs(duration_ms / 1000 - duration) > 2):
@@ -237,7 +242,7 @@ def confirmed_cue_tracks(
                     continue
                 match = {"path": path, "size": fingerprint[0], "mtime": fingerprint[1]}
                 clip = cueplay.find_slice(
-                    path, lambda name, artist: title_key(name) == title and split_artist_set(artist) == artists,
+                    path, lambda name, artist: song_title_key(name) == title and split_artist_set(artist) == artists,
                     duration)
                 if not clip or _readable_audio_file(path) != fingerprint:
                     continue

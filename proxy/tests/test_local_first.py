@@ -244,14 +244,15 @@ def _write_recommend_cache(env, guid, title="晴天", artist="周杰伦", album=
 def test_qq_daily_only_marks_unmatched_tracks_and_plays_local_file(env, monkeypatch):
     from unittest.mock import AsyncMock
 
-    _, audio = _seed_library_song(env)
+    _, audio = _seed_library_song(
+        env, title="你的轨迹 (Lover Killer)", artists=("TheRick", "PopDan"))
     monkeypatch.setitem(CONF, "online_track_label", "☁️")
     monkeypatch.setitem(CONF, "online_library_dir", env["dirs"]["library"])
     monkeypatch.setattr(appmod, "_probe_upstream_auth",
                         AsyncMock(return_value=(True, "alice", None)))
     monkeypatch.setattr(appmod, "_online_favorite_set_for_user", AsyncMock(return_value=set()))
     snapshot = {"day": "2026-12-21", "updated_at": 1797782412, "tracks": [
-        {"id": "lx:tx:QQA", "title": "晴天", "artist": "周杰伦", "album": "叶惠美", "duration_s": 2},
+        {"id": "lx:tx:QQA", "title": "你的轨迹（Lover Killer)", "artist": "TheRick、PopDan", "duration_s": 2},
         {"id": "lx:tx:QQB", "title": "夜曲", "artist": "周杰伦", "duration_s": 2},
     ]}
     monkeypatch.setattr(appmod, "_qq_daily_snapshot", lambda: snapshot)
@@ -261,7 +262,7 @@ def test_qq_daily_only_marks_unmatched_tracks_and_plays_local_file(env, monkeypa
     with TestClient(app) as client:
         page = client.get("/music/api/v1/track/playlist-detail/list",
                           params={"playlistGUID": appmod.qqdaily.FAKE_GUID}).json()["data"]["list"]
-        assert [track["title"] for track in page] == ["晴天", "☁️ 夜曲"]
+        assert [track["title"] for track in page] == ["你的轨迹（Lover Killer)", "☁️ 夜曲"]
         playback = client.get("/music/api/v1/track/stream", params={"guid": page[0]["guid"]})
     assert playback.status_code == 200 and playback.content == audio
     online.assert_not_called()
