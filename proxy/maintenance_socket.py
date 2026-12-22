@@ -43,6 +43,7 @@ SIDEBAR_ORDER_MAX_BODY = 1024 * 1024
 LLM_TEST_PATH = "/api/maintenance/llm-test"
 FS_CHECK_PATH = "/api/fs-check"
 DIAGNOSTICS_PATH = "/api/diagnostics/status"
+LOCAL_MATCH_DIAGNOSTICS_PATH = "/api/diagnostics/local-match"
 LAYOUTS = frozenset(("flat", "artist", "album", "artist_album"))
 
 
@@ -69,6 +70,7 @@ def _route(method: str, path: str) -> bool:
     return ((method == "POST" and path == CLEANUP_PATH)
             or (method == "POST" and path == PLAYBACK_CLEAR_PATH)
             or (method == "GET" and path == DIAGNOSTICS_PATH)
+            or (method == "POST" and path == LOCAL_MATCH_DIAGNOSTICS_PATH)
             or (method == "GET" and path == "/api/maintenance/music-users")
             or (method == "GET" and path == USER_STORAGE_PATH)
             or (method == "POST" and path == SCAN_ADMIN_TEST_PATH)
@@ -88,6 +90,13 @@ def _route(method: str, path: str) -> bool:
 def _validate_body(method: str, path: str, body):
     if method == "GET":
         return {}
+    if path == LOCAL_MATCH_DIAGNOSTICS_PATH:
+        if (not isinstance(body, dict) or set(body) != {"guid", "title", "artist"}
+                or not all(isinstance(value, str) for value in body.values())
+                or not re.fullmatch(r"[0-9a-f]{32}", body["guid"])
+                or not all(0 < len(body[key]) <= 512 for key in ("title", "artist"))):
+            raise ValueError("Invalid local match diagnostic request")
+        return body
     if path == PLAYLIST_DOWNLOAD_PATH:
         return validate_playlist_download_selection(body)
     if path == QQ_DAILY_PATH:

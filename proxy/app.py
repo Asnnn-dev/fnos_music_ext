@@ -66,7 +66,9 @@ try:
     from . import localmatch
     from . import artist_identity
     from . import music_compat
-    from .maintenance_socket import PLAYLIST_DOWNLOAD_PATH, PLAYLIST_DOWNLOAD_TASKS_PATH, SIDEBAR_ORDER_PATH
+    from .maintenance_socket import (
+        LOCAL_MATCH_DIAGNOSTICS_PATH, PLAYLIST_DOWNLOAD_PATH, PLAYLIST_DOWNLOAD_TASKS_PATH, SIDEBAR_ORDER_PATH,
+    )
     from .organize import target_dir as layout_target_dir, safe_part as safe_layout_part
     from .userstorage import (
         auto_user_root, effective_user_root, is_auto_user_dir_name, load_user_dir_names,
@@ -101,7 +103,9 @@ except ImportError:  # uvicorn --app-dir proxy
     import localmatch  # type: ignore
     import artist_identity  # type: ignore
     import music_compat  # type: ignore
-    from maintenance_socket import PLAYLIST_DOWNLOAD_PATH, PLAYLIST_DOWNLOAD_TASKS_PATH, SIDEBAR_ORDER_PATH
+    from maintenance_socket import (
+        LOCAL_MATCH_DIAGNOSTICS_PATH, PLAYLIST_DOWNLOAD_PATH, PLAYLIST_DOWNLOAD_TASKS_PATH, SIDEBAR_ORDER_PATH,
+    )
     from organize import target_dir as layout_target_dir, safe_part as safe_layout_part
     from userstorage import (  # type: ignore
         auto_user_root, effective_user_root, is_auto_user_dir_name, load_user_dir_names,
@@ -7016,6 +7020,10 @@ def _qq_daily_card(snapshot: dict, raw_guid: str = "", *, guid: str = qqdaily.GU
 
 async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int, dict]:
     global _maintenance_task, _organize_task, _last_organize_job
+    if method == "POST" and path == LOCAL_MATCH_DIAGNOSTICS_PATH:
+        db_path = str(CONF.get("music_db") or dailyrec.music_db_path())
+        return 200, await asyncio.to_thread(
+            localmatch.diagnose_library_match, db_path, body["guid"], body["title"], body["artist"])
     if method == "POST" and path == qqdaily.MAINTENANCE_PATH:
         scope = body["scope"]
         configs = _qq_playlist_configs(include_disabled=True)

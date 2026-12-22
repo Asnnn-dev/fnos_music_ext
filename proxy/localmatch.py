@@ -195,6 +195,37 @@ def readable_library_tracks(
     return found
 
 
+def diagnose_library_match(db_path: str, guid: str, title: str, artist: str) -> dict:
+    """Explain why a known official track was selected or excluded."""
+    sql = f"""
+        SELECT t.title, {_LIBRARY_ARTIST_NAMES} AS artist_values, af.path,
+               t.is_audio_file_deleted, t.is_admin_deleted, t.is_cue, af.is_physical_file_deleted
+        FROM track t LEFT JOIN audio_file af ON af.id = t.audio_file_id
+        WHERE t.guid = ?
+    """
+    try:
+        with musicdb.privileged_read(), closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)) as con:
+            row = con.execute(sql, (guid,)).fetchone()
+        if row is None:
+            return {"status": "guid_missing"}
+        actual_title, actual_artist, path, audio_deleted, admin_deleted, cue, file_deleted = row
+        match = resolve_in_library(db_path, title, artist)
+        title_matches = song_title_key(title) == song_title_key(actual_title)
+        artist_matches = split_artist_set(artist) == split_artist_set(actual_artist)
+        with musicdb.as_service_user():
+            readable = bool(path and _readable_audio_file(path))
+            return {"status": "found", "title_matches": title_matches, "artist_matches": artist_matches,
+                    "indexed_title": None if title_matches else actual_title,
+                    "indexed_artist": None if artist_matches else actual_artist,
+                    "is_audio_file_deleted": audio_deleted, "is_admin_deleted": admin_deleted,
+                    "is_cue": cue, "is_physical_file_deleted": file_deleted,
+                    "file_exists": bool(path and os.path.isfile(path)),
+                    "file_readable": readable, "indexed_path": None if readable else path,
+                    "resolver_hit": bool(match), "resolver_selected_requested_guid": bool(match and match["track_guid"] == guid)}
+    except sqlite3.Error as exc:
+        return {"status": "db_error", "sqlite_error": getattr(exc, "sqlite_errorname", type(exc).__name__)}
+
+
 def _cue_album_key(album: str) -> str:
     # Pressing annotations do not identify a new album. Keep version words such
     # as Live, Remix, Remaster and Deluxe as part of the matching identity.
