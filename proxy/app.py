@@ -63,7 +63,7 @@ try:
     from .direct_play import DirectMediaTarget, DirectTargetBindings, FileTargetBindings
     from .scan_auth import ScanAdminSession, ScanAuthError, authx_header
     from . import localrecommend as localrec
-    from . import localmatch
+    from . import localmatch, musicdb
     from . import artist_identity
     from . import music_compat
     from .maintenance_socket import (
@@ -100,7 +100,7 @@ except ImportError:  # uvicorn --app-dir proxy
     from direct_play import DirectMediaTarget, DirectTargetBindings, FileTargetBindings  # type: ignore
     from scan_auth import ScanAdminSession, ScanAuthError, authx_header  # type: ignore
     import localrecommend as localrec
-    import localmatch  # type: ignore
+    import localmatch, musicdb  # type: ignore
     import artist_identity  # type: ignore
     import music_compat  # type: ignore
     from maintenance_socket import (
@@ -5873,6 +5873,62 @@ def _display_track_match_key(track: dict, title: str) -> tuple[str, frozenset[st
     return localmatch.song_title_key(strip_source_tag(title)), localmatch.split_artist_set(artists)
 
 
+def _saved_folder_matches(db_path: str, queries: dict, user_guid: str = "") -> dict:
+    """Check tagged audio in the configured save folder when the index misses it."""
+    root = str(CONF.get("tee_save_dir") or "").strip()
+    if not os.path.isabs(root) or not queries or _within_dir(root, CONF["cache_dir"]):
+        return {}
+    try:
+        directory_map = parse_user_map(CONF.get("tee_save_dir_by_user"), kind="下载目录映射")
+    except ValueError:
+        return {}
+    private_roots = [os.path.join(root, "users"), *directory_map.values()]
+    if CONF.get("tee_save_by_user"):
+        if not user_guid or user_guid == "shared":
+            return {}
+        try:
+            root_for_user = effective_user_root(CONF, user_guid, root)
+            validate_effective_roots(CONF, {**directory_map, user_guid: root_for_user}, root)
+            root = root_for_user
+            private_roots = []
+        except (ValueError, OSError, UserStorageError):
+            return {}
+    folder = CONF.get("online_library_dir")
+    candidates = [
+        (guid, localmatch.song_title_key(safe_basename_title(title)), identity)
+        for guid, (title, identity) in queries.items() if title and all(identity[:2]) and identity[3] > 0
+    ]
+    hits = {}
+    ambiguous = set()
+    if not candidates:
+        return hits
+    with musicdb.as_service_user():
+        for directory, subdirs, files in os.walk(root, followlinks=False):
+            subdirs[:] = [name for name in subdirs if not any(
+                _within_dir(os.path.join(directory, name), private) for private in private_roots
+            )]
+            for filename in files:
+                stem, ext = os.path.splitext(filename)
+                if ext.lstrip(".").lower() not in CACHE_EXTS:
+                    continue
+                key = localmatch.song_title_key(stem)
+                for guid, name, identity in candidates:
+                    if guid in ambiguous or name not in key:
+                        continue
+                    path = os.path.join(directory, filename)
+                    if os.path.islink(path) or not _within_dir(path, root) or (folder and not _within_dir(path, folder)):
+                        continue
+                    match = localmatch.saved_file_match(db_path, path, *identity)
+                    if match is None:
+                        continue
+                    if guid in hits:
+                        hits.pop(guid)
+                        ambiguous.add(guid)
+                    else:
+                        hits[guid] = match
+    return hits
+
+
 def disguise_client_json(obj, *, user_guid: str = "", search_result: bool = False):
     """Encode online IDs for fnMusic and apply the configured track label."""
     label = CONF["online_track_label"]
@@ -5912,7 +5968,7 @@ def disguise_client_json(obj, *, user_guid: str = "", search_result: bool = Fals
                     except (TypeError, ValueError):
                         duration = 0.0
                     cue_queries[guid] = (*match, _album_name_from_obj(value), duration)
-                    pending.append((out, same_name, match, guid))
+                    pending.append((out, same_name, match, guid, strip_source_tag(display_title)))
             elif label and not value.get("isCue"):
                 path = audio_spec.get("path")
                 if isinstance(path, str) and os.path.isabs(path):
@@ -5940,8 +5996,12 @@ def disguise_client_json(obj, *, user_guid: str = "", search_result: bool = Fals
             db_path, {guid: query for guid, query in cue_queries.items() if query[:2] not in local},
             accepts_path=accepts_path,
         )
-        for track, same_name, match, guid in pending:
-            if match not in local and guid not in cue_matches:
+        saved_matches = _saved_folder_matches(db_path, {
+            guid: (title, cue_queries[guid])
+            for _, _, match, guid, title in pending if match not in local and guid not in cue_matches
+        }, user_guid)
+        for track, same_name, match, guid, _ in pending:
+            if match not in local and guid not in cue_matches and guid not in saved_matches:
                 track["title"] = f'{label} {track["title"]}'
                 if same_name:
                     track["name"] = track["title"]
@@ -12145,18 +12205,29 @@ async def resolve_local_play(request: Request, guid: str, *, probe: bool = True)
         title, artist, album, cover = _local_needle_provider(request, guid)()
         meta = _local_online_metadata(request, guid)
         duration = meta.get("duration_s") or 0
-        if not isinstance(duration, (int, float)) or not album or not duration:
+        if not isinstance(duration, (int, float)) or not duration:
             return None
+        identity = (localmatch.song_title_key(title), localmatch.split_artist_set(artist), album, duration)
         folder = CONF.get("online_library_dir")
         cue_matches = await asyncio.to_thread(
             localmatch.confirmed_cue_tracks, db_path,
-            {guid: (localmatch.song_title_key(title), localmatch.split_artist_set(artist), album, duration)},
+            {guid: identity},
             accepts_path=(lambda path: _within_dir(path, folder)) if folder else None,
         )
         match = cue_matches.get(guid)
         if match is None:
-            return None
-        return {**match, "meta": {"title": title, "artist": artist, "album": album, "cover_url": cover}}
+            user_guid = ""
+            if CONF.get("tee_save_by_user"):
+                authed, user_guid, _ = await _probe_upstream_auth(request, get_upstream_client(request.app))
+                if not authed:
+                    return None
+            matches = await asyncio.to_thread(_saved_folder_matches, db_path, {guid: (title, identity)}, user_guid)
+            match = matches.get(guid)
+            if match is None:
+                return None
+        match = {**match, "meta": {"title": title, "artist": artist, "album": album, "cover_url": cover}}
+        if match.get("cue_slice") is not None:
+            return match
     if localmatch.fault_active(guid, match):
         fn_diag(logger, "local_first_skip_fault", guid=guid)
         return None

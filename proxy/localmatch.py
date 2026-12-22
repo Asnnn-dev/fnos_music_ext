@@ -206,10 +206,18 @@ def diagnose_library_match(db_path: str, guid: str, title: str, artist: str) -> 
     try:
         with musicdb.privileged_read(), closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)) as con:
             row = con.execute(sql, (guid,)).fetchone()
-        if row is None:
-            return {"status": "guid_missing"}
-        actual_title, actual_artist, path, audio_deleted, admin_deleted, cue, file_deleted = row
+            title_candidates = []
+            if row is None:
+                con.create_function("local_title", 1, song_title_key, deterministic=True)
+                title_candidates = con.execute(sql.replace("t.guid = ?", "local_title(t.title) = ?"),
+                                               (song_title_key(title),)).fetchall()
         match = resolve_in_library(db_path, title, artist)
+        if row is None:
+            return {"status": "guid_missing", "resolver_hit": bool(match),
+                    "indexed_title_count": len(title_candidates),
+                    "indexed_title_artist_count": sum(
+                        split_artist_set(candidate[1]) == split_artist_set(artist) for candidate in title_candidates)}
+        actual_title, actual_artist, path, audio_deleted, admin_deleted, cue, file_deleted = row
         title_matches = song_title_key(title) == song_title_key(actual_title)
         artist_matches = split_artist_set(artist) == split_artist_set(actual_artist)
         with musicdb.as_service_user():
@@ -224,6 +232,46 @@ def diagnose_library_match(db_path: str, guid: str, title: str, artist: str) -> 
                     "resolver_hit": bool(match), "resolver_selected_requested_guid": bool(match and match["track_guid"] == guid)}
     except sqlite3.Error as exc:
         return {"status": "db_error", "sqlite_error": getattr(exc, "sqlite_errorname", type(exc).__name__)}
+
+
+def _audio_tag_values(media, field: str, id3: str):
+    values = media.get(field) or media.get(id3) or ()
+    values = getattr(values, "text", values)
+    return (values,) if isinstance(values, str) else values
+
+
+def saved_file_match(db_path: str, path: str, title: str, artists: frozenset[str],
+                     album: str, duration: float) -> dict | None:
+    """Confirm the tags of a file in the configured download folder."""
+    fingerprint = _readable_audio_file(path)
+    if not fingerprint or not title or not artists or duration <= 0:
+        return None
+    try:
+        from mutagen import File as MutagenFile
+
+        media = MutagenFile(path, easy=True)
+        if media is None or media.info is None:
+            return None
+        names = frozenset().union(*(split_artist_set(value) for value in _audio_tag_values(media, "artist", "TPE1")))
+        length = float(getattr(media.info, "length", 0) or 0)
+        if (not any(song_title_key(value) == title for value in _audio_tag_values(media, "title", "TIT2"))
+                or names != artists or not length or abs(length - duration) > 2
+                or (album and not any(normalize_text(value) == normalize_text(album)
+                                      for value in _audio_tag_values(media, "album", "TALB")))):
+            return None
+        with musicdb.privileged_read(), closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)) as con:
+            flags = con.execute("""
+                SELECT t.is_audio_file_deleted, t.is_admin_deleted, t.is_cue, af.is_physical_file_deleted
+                  FROM audio_file af LEFT JOIN track t ON af.id = t.audio_file_id
+                 WHERE af.path IN (?, ?)
+            """, (path, os.path.realpath(path))).fetchall()
+        if (flags and all(any(row) for row in flags)) or _readable_audio_file(path) != fingerprint:
+            return None
+    except Exception as exc:  # Corrupt tags or an unavailable library must not prevent online playback.
+        logger.debug("saved audio match unavailable: %s", type(exc).__name__)
+        return None
+    return {"path": path, "size": fingerprint[0], "mtime": fingerprint[1],
+            "ext": os.path.splitext(path)[1].lstrip(".").lower(), "duration_s": length, "album": album}
 
 
 def _cue_album_key(album: str) -> str:

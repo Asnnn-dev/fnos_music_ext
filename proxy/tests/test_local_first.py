@@ -241,11 +241,12 @@ def _write_recommend_cache(env, guid, title="晴天", artist="周杰伦", album=
 
 # === 播放链路：本地命中 ===
 
-def test_qq_daily_only_marks_unmatched_tracks_and_plays_local_file(env, monkeypatch):
+@pytest.mark.parametrize("indexed_artists", [("TheRick", "PopDan"), ("TheRick、PopDan",)])
+def test_qq_daily_only_marks_unmatched_tracks_and_plays_local_file(env, monkeypatch, indexed_artists):
     from unittest.mock import AsyncMock
 
     _, audio = _seed_library_song(
-        env, title="你的轨迹 (Lover Killer)", artists=("TheRick", "PopDan"))
+        env, title="你的轨迹 (Lover Killer)", artists=indexed_artists)
     monkeypatch.setitem(CONF, "online_track_label", "☁️")
     monkeypatch.setitem(CONF, "online_library_dir", env["dirs"]["library"])
     monkeypatch.setattr(appmod, "_probe_upstream_auth",
@@ -265,6 +266,57 @@ def test_qq_daily_only_marks_unmatched_tracks_and_plays_local_file(env, monkeypa
         assert [track["title"] for track in page] == ["你的轨迹（Lover Killer)", "☁️ 夜曲"]
         playback = client.get("/music/api/v1/track/stream", params={"guid": page[0]["guid"]})
     assert playback.status_code == 200 and playback.content == audio
+    online.assert_not_called()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_qq_playlist_matches_tagged_saved_file_missing_from_index(env, monkeypatch, deleted):
+    from unittest.mock import AsyncMock
+
+    from mutagen.id3 import TALB, TIT2, TPE1
+    from mutagen.wave import WAVE
+
+    directory = env["dirs"]["library"]
+    path = os.path.join(directory, "TheRick、PopDan - 你的轨迹 (Lover Killer).wav")
+    _make_wav(path, 2)
+    media = WAVE(path)
+    media.add_tags()
+    media.tags.add(TIT2(encoding=3, text=["你的轨迹 (Lover Killer)"]))
+    media.tags.add(TPE1(encoding=3, text=["TheRick、PopDan"]))
+    media.tags.add(TALB(encoding=3, text=["你的轨迹（Lover Killer)"]))
+    media.save()
+    rows = [{"id": 1, "title": "你的轨迹 (Lover Killer)", "artists": ["TheRick", "PopDan"],
+             "path": path, "is_admin_deleted": 1}] if deleted else []
+    _make_db(CONF["music_db"], rows)
+    monkeypatch.setitem(CONF, "online_track_label", "☁️")
+    monkeypatch.setitem(CONF, "online_library_dir", directory)
+    monkeypatch.setattr(appmod, "_probe_upstream_auth", AsyncMock(return_value=(True, "alice", None)))
+    monkeypatch.setattr(appmod, "_online_favorite_set_for_user", AsyncMock(return_value=set()))
+    scope = "playlist:" + "a" * 32
+    guid = appmod.qqdaily.playlist_guid(scope)
+    monkeypatch.setitem(CONF, "qq_daily_by_scope", json.dumps({
+        scope: {"link": "https://y.qq.com/n/ryqq/playlist/123", "attempts": 5, "name": "新歌推荐"},
+    }))
+    title = "你的轨迹（Lover Killer)"
+    snapshot = {"day": "2026-12-22", "updated_at": 1797868803, "tracks": [
+        {"id": "lx:tx:QQA", "title": title, "artist": "TheRick、PopDan", "album": title, "duration_s": 2},
+        {"id": "lx:tx:QQB", "title": title, "artist": "TheRick", "album": title, "duration_s": 2},
+    ]}
+    monkeypatch.setattr(appmod, "_qq_playlist_snapshot", lambda requested: snapshot if requested == guid else {})
+    fake = appmod.fake_official_guid(guid)
+    online = AsyncMock(side_effect=AssertionError("local playback called the online resolver"))
+    monkeypatch.setattr(appmod, "resolve_lx_url_shared", online)
+    with TestClient(app) as client:
+        body = client.get("/music/api/v1/track/playlist-detail/list",
+                          params={"playlistGUID": fake}).json()["data"]
+        first, other = body["list"]
+        assert first["title"] == (f"☁️ {title}" if deleted else title)
+        assert other["title"] == f"☁️ {title}"
+        if not deleted:
+            playback = client.get("/music/api/v1/track/stream", params={"guid": first["guid"]})
+            assert playback.status_code == 200
+            with open(path, "rb") as audio:
+                assert playback.content == audio.read()
     online.assert_not_called()
 
 
