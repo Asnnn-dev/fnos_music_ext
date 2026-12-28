@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Publish this exact VERSION from main (leave empty to build only)'
+        description: 'Publish this expected next version from main (leave empty to build only)'
         required: false
         type: string
   repository_dispatch:
@@ -16,6 +16,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.release_version != '') && 'fnmusic-github-release' || format('fnmusic-ci-{0}', github.run_id) }}
+  queue: max
 
 jobs:
   test:
@@ -443,23 +447,54 @@ jobs:
     needs: [test, shellcheck, fpk, production, production-netease, images-multiarch, fpk-image-bundle]
     if: github.event_name == 'workflow_dispatch' || ((github.event_name == 'push' || (github.event_name == 'repository_dispatch' && github.repository == 'Asnnn-dev/fnos_music_ext' && github.actor == 'github-actions[bot]' && github.event.client_payload.sha == github.sha)) && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Build and check FPK
+      - name: Select FPK version
+        id: version
+        shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'repository_dispatch' || inputs.release_version != '') }}
           RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           declared=$(cat VERSION)
+          [[ "$declared" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]
           base=${declared%-*}
-          version=$(printf '%s\n' "$declared" "$base-$((1 + GITHUB_RUN_NUMBER))" | sort -V | tail -1)
+          version="$declared"
           if [[ -n "$RELEASE_VERSION" ]]; then
             test "$GITHUB_REF" = refs/heads/main
-            [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+$ ]]
-            test "$RELEASE_VERSION" = "$declared"
-            version="$RELEASE_VERSION"
           fi
+          if [[ "$PUBLISH" == true ]]; then
+            # Keep the old run-number build available without carrying its suffix into the new sequence.
+            releases=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -c --arg base "$base" '
+              [.[][] | select(.draft == false and .prerelease == false and .tag_name != "fnmusic-ext-3.4.2-31")
+                | .target_commitish as $commit
+                | .tag_name | capture("^fnmusic-ext-(?<base>[0-9]+\\.[0-9]+\\.[0-9]+)-(?<revision>[1-9][0-9]*)(?:-numbered)?$")
+                | select(.base == $base) | {revision: (.revision | tonumber), $commit}]')
+            if jq -e --arg sha "$GITHUB_SHA" 'any(.[]; .commit == $sha)' <<< "$releases" > /dev/null; then
+              echo "An FPK has already been published for $GITHUB_SHA"
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            revision=$(jq '[.[].revision] | (max // 0) + 1' <<< "$releases")
+            version="$base-$revision"
+            if [[ -n "$RELEASE_VERSION" && "$RELEASE_VERSION" != "$version" ]]; then
+              echo "Requested version $RELEASE_VERSION does not match the next release $version"
+              exit 1
+            fi
+          fi
+          echo "FPK version: $version (publish: $PUBLISH)"
+          printf 'version=%s\npublish=%s\n' "$version" "$PUBLISH" >> "$GITHUB_OUTPUT"
+      - name: Build and check FPK
+        if: steps.version.outputs.version != ''
+        env:
+          FPK_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          version="$FPK_VERSION"
           echo "$version" > VERSION
           jq --arg v "$version" '.extension_version = $v' FNMUSIC_COMPAT.json > compat.tmp
           mv compat.tmp FNMUSIC_COMPAT.json
@@ -472,6 +507,7 @@ jobs:
           tar -xOf "$file" app.tgz | tar -tzf - > /dev/null
           echo "$version" > dist/version
       - uses: actions/upload-artifact@v4
+        if: steps.version.outputs.version != ''
         with:
           name: release-fpk
           path: |
@@ -481,13 +517,10 @@ jobs:
 
   publish-fpk:
     needs: build-release
-    if: (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release_version != '') || (github.event_name == 'repository_dispatch' && github.repository == 'Asnnn-dev/fnos_music_ext' && github.actor == 'github-actions[bot]' && github.event.client_payload.sha == github.sha)) && github.ref == 'refs/heads/main'
+    if: needs.build-release.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    concurrency:
-      group: fnmusic-github-release-${{ github.repository }}
-      cancel-in-progress: false
     steps:
       - uses: actions/checkout@v4
         with:
@@ -504,17 +537,9 @@ jobs:
             test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           fi
           version=$(cat version)
-          current=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
-            .[] | select(.draft == false and .prerelease == false) | .tag_name
-            | select(test("^fnmusic-ext-[0-9]+\\.[0-9]+\\.[0-9]+-[0-9]+$"))
-            | ltrimstr("fnmusic-ext-")' | sort -V | tail -1)
-          if [[ "$current" == "$version" ]]; then
-            echo "Version is already published on GitHub: $version"
-            exit 0
-          fi
-          if [[ -n "$current" && $(printf '%s\n' "$current" "$version" | sort -V | tail -1) != "$version" ]]; then
-            echo "A newer version is already published on GitHub: $current"
-            exit 0
-          fi
           tag="fnmusic-ext-$version"
-          gh release create "$tag" "fnmusic-ext-$version.fpk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "fnmusic-ext $version" --generate-notes
+          if [[ "$tag" == fnmusic-ext-3.4.2-31 ]]; then
+            # The historical release keeps its tag and download URL.
+            tag="$tag-numbered"
+          fi
+          gh release create "$tag" "fnmusic-ext-$version.fpk" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "fnmusic-ext $version" --generate-notes --latest
