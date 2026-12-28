@@ -586,6 +586,82 @@ def test_play_history_needle_and_range_head(env):
     assert env["musicdl"] == [] and env["musicbox"] == []
 
 
+@pytest.mark.parametrize("other_copy", ["none", "download", "library", "ambiguous"])
+def test_legacy_play_history_uses_unique_saved_audio_and_prefers_local_copy(env, monkeypatch, other_copy):
+    from unittest.mock import AsyncMock
+
+    from mutagen.id3 import TALB, TIT2, TPE1
+    from mutagen.wave import WAVE
+
+    qq_guid = "online:lx:tx:legacy"
+    kg_guid = "online:lx:kg:saved"
+    title = "河畔 (River)"
+    artists = "甲、乙"
+    album = "河畔 (单曲)"
+    saved = Path(env["dirs"]["library"]) / f"甲、乙 - {title}.wav"
+    _make_wav(saved, 2)
+    media = WAVE(saved)
+    media.add_tags()
+    media.tags.add(TIT2(encoding=3, text=[title]))
+    media.tags.add(TPE1(encoding=3, text=[artists]))
+    media.tags.add(TALB(encoding=3, text=[album]))
+    media.save()
+    if other_copy == "ambiguous":
+        saved.with_name(f"另一份 {title}.wav").write_bytes(saved.read_bytes())
+    _make_db(CONF["music_db"], [])
+    monkeypatch.setitem(CONF, "online_track_label", "☁️")
+    monkeypatch.setattr(appmod, "_probe_upstream_auth", AsyncMock(return_value=(True, "u1", None)))
+    monkeypatch.setattr(appmod, "_online_favorite_set_for_user", AsyncMock(return_value=set()))
+    online = AsyncMock(side_effect=AssertionError("unexpected online audio resolution"))
+    monkeypatch.setattr(appmod, "resolve_lx_url_shared", online)
+
+    native = {"guid": "local-id", "title": title, "artists": [{"name": "甲"}, {"name": "乙"}],
+              "album": {"name": album}, "duration": 2000, "audioSpec": {"path": str(saved)}}
+    official = [native] if other_copy == "library" else []
+    app.state.upstream_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
+            "code": 0, "data": {"list": official, "total": len(official)},
+        })), base_url="http://unix")
+    if other_copy in ("download", "library"):
+        appmod.dailyrec.record_online_play("u1", kg_guid, {
+            "title": title, "artist": artists, "album": album, "duration_s": 2,
+        })
+    appmod.dailyrec.record_online_play("u1", qq_guid, {
+        "title": "河畔（River)", "artist": artists, "album": "河畔（单曲)",
+    })
+
+    with TestClient(app) as client:
+        data = client.get("/music/api/v1/play-history/list").json()["data"]
+        row, = data["list"]
+        assert data["total"] == 1
+        if other_copy == "ambiguous":
+            assert row["title"].startswith("☁️") and row["duration"] == 0
+        else:
+            expected_guid = {
+                "none": appmod.fake_official_guid(qq_guid),
+                "download": appmod.fake_official_guid(kg_guid),
+                "library": native["guid"],
+            }
+            assert row["guid"] == expected_guid[other_copy]
+            assert row["duration"] == 2000
+            assert not row["title"].startswith("☁️")
+            if other_copy != "library":
+                playback = client.get("/music/api/v1/track/stream", params={"guid": row["guid"]})
+                assert playback.content == saved.read_bytes()
+    online.assert_not_called()
+
+
+def test_recent_plays_keep_recordings_with_different_albums_or_lengths():
+    track = {"title": "河畔 (River)", "artists": [{"name": "甲"}, {"name": "乙"}],
+             "album": {"name": "单曲"}, "duration": 170000}
+    longer = {**track, "duration": 183000}
+    live_album = {**track, "album": {"name": "现场专辑"}}
+    local = {**track, "guid": "local-id", "title": "河畔（River)"}
+
+    rows = [(track, track, 0), (longer, longer, 0), (live_album, live_album, 0), (local, local, 3)]
+    assert appmod._unique_play_history(rows) == [local, longer, live_album]
+
+
 def test_metadata_uses_local_specs_and_skips_online_detail(env):
     """metadata/audio-info 用本地格式/大小/时长；网易直链预取与详情请求跳过。"""
     wav_path, _ = _seed_library_song(env, seconds=2.0)

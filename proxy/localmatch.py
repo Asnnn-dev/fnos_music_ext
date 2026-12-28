@@ -241,10 +241,13 @@ def _audio_tag_values(media, field: str, id3: str):
 
 
 def saved_file_match(db_path: str, path: str, title: str, artists: frozenset[str],
-                     album: str, duration: float) -> dict | None:
+                     album: str, duration: float | None) -> dict | None:
     """Confirm the tags of a file in the configured download folder."""
     fingerprint = _readable_audio_file(path)
-    if not fingerprint or not title or not artists or duration <= 0:
+    expected_album = song_title_key(album)
+    if not fingerprint or not title or not artists:
+        return None
+    if (duration is None and not expected_album) or (duration is not None and not duration > 0):
         return None
     try:
         from mutagen import File as MutagenFile
@@ -255,9 +258,9 @@ def saved_file_match(db_path: str, path: str, title: str, artists: frozenset[str
         names = frozenset().union(*(split_artist_set(value) for value in _audio_tag_values(media, "artist", "TPE1")))
         length = float(getattr(media.info, "length", 0) or 0)
         if (not any(song_title_key(value) == title for value in _audio_tag_values(media, "title", "TIT2"))
-                or names != artists or not length or abs(length - duration) > 2
-                or (album and not any(normalize_text(value) == normalize_text(album)
-                                      for value in _audio_tag_values(media, "album", "TALB")))):
+                or names != artists or not length or (duration is not None and abs(length - duration) > 2)
+                or (expected_album and not any(song_title_key(value) == expected_album
+                                               for value in _audio_tag_values(media, "album", "TALB")))):
             return None
         with musicdb.privileged_read(), closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2)) as con:
             flags = con.execute("""

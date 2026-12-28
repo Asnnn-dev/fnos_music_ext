@@ -5878,7 +5878,8 @@ def _display_track_match_key(track: dict, title: str) -> tuple[str, frozenset[st
     return localmatch.song_title_key(strip_source_tag(title)), localmatch.split_artist_set(artists)
 
 
-def _saved_folder_matches(db_path: str, queries: dict, user_guid: str = "") -> dict:
+def _saved_folder_matches(db_path: str, queries: dict, user_guid: str = "", *,
+                          allow_missing_duration: bool = False) -> dict:
     """Check tagged audio in the configured save folder when the index misses it."""
     root = str(CONF.get("tee_save_dir") or "").strip()
     if not os.path.isabs(root) or not queries or _within_dir(root, CONF["cache_dir"]):
@@ -5899,10 +5900,16 @@ def _saved_folder_matches(db_path: str, queries: dict, user_guid: str = "") -> d
         except (ValueError, OSError, UserStorageError):
             return {}
     folder = CONF.get("online_library_dir")
-    candidates = [
-        (guid, localmatch.song_title_key(safe_basename_title(title)), identity)
-        for guid, (title, identity) in queries.items() if title and all(identity[:2]) and identity[3] > 0
-    ]
+    candidates = []
+    for guid, (title, (title_key, artists, album, duration)) in queries.items():
+        if not title or not title_key or not artists:
+            continue
+        if duration == 0 and allow_missing_duration and album:
+            duration = None
+        elif not duration > 0:
+            continue
+        filename_key = localmatch.song_title_key(safe_basename_title(title))
+        candidates.append((guid, filename_key, (title_key, artists, album, duration)))
     hits = {}
     ambiguous = set()
     if not candidates:
@@ -5934,7 +5941,8 @@ def _saved_folder_matches(db_path: str, queries: dict, user_guid: str = "") -> d
     return hits
 
 
-def disguise_client_json(obj, *, user_guid: str = "", search_result: bool = False):
+def disguise_client_json(obj, *, user_guid: str = "", search_result: bool = False,
+                         local_guids: set[str] | None = None):
     """Encode online IDs for fnMusic and apply the configured track label."""
     label = CONF["online_track_label"]
     folder = CONF["online_library_dir"]
@@ -5964,16 +5972,20 @@ def disguise_client_json(obj, *, user_guid: str = "", search_result: bool = Fals
                 out["title"] = display_title
                 if same_name:
                     out["name"] = display_title
-                if display_title and label and not _has_readable_download(guid, folder, user_guid=user_guid):
-                    match = _display_track_match_key(value, display_title)
-                    if all(match):
-                        wanted.add(match)
-                    try:
-                        duration = float(value.get("duration_s") or float(value.get("duration") or 0) / 1000)
-                    except (TypeError, ValueError):
-                        duration = 0.0
-                    cue_queries[guid] = (*match, _album_name_from_obj(value), duration)
-                    pending.append((out, same_name, match, guid, strip_source_tag(display_title)))
+                if display_title and (label or local_guids is not None):
+                    if _has_readable_download(guid, folder, user_guid=user_guid):
+                        if local_guids is not None:
+                            local_guids.add(guid)
+                    else:
+                        match = _display_track_match_key(value, display_title)
+                        if all(match):
+                            wanted.add(match)
+                        try:
+                            duration = float(value.get("duration_s") or float(value.get("duration") or 0) / 1000)
+                        except (TypeError, ValueError):
+                            duration = 0.0
+                        cue_queries[guid] = (*match, _album_name_from_obj(value), duration)
+                        pending.append((out, same_name, match, guid, strip_source_tag(display_title)))
             elif label and not value.get("isCue"):
                 path = audio_spec.get("path")
                 if isinstance(path, str) and os.path.isabs(path):
@@ -6006,7 +6018,10 @@ def disguise_client_json(obj, *, user_guid: str = "", search_result: bool = Fals
             for _, _, match, guid, title in pending if match not in local and guid not in cue_matches
         }, user_guid)
         for track, same_name, match, guid, _ in pending:
-            if match not in local and guid not in cue_matches and guid not in saved_matches:
+            if match in local or guid in cue_matches or guid in saved_matches:
+                if local_guids is not None:
+                    local_guids.add(guid)
+            elif label:
                 track["title"] = f'{label} {track["title"]}'
                 if same_name:
                     track["name"] = track["title"]
@@ -19464,6 +19479,65 @@ async def event_report(request: Request):
     return JSONResponse(content={"code": 0, "msg": "ok", "data": None})
 
 
+def _play_history_duration(track: dict) -> float:
+    try:
+        duration = float(track.get("duration_s") or float(track.get("duration") or 0) / 1000)
+    except (TypeError, ValueError):
+        return 0
+    return duration if math.isfinite(duration) and duration > 0 else 0
+
+
+def _play_history_identity(track: dict) -> tuple[str, frozenset[str], str] | None:
+    title = str(track.get("title") or "")
+    title_key, artists = _display_track_match_key(track, title)
+    album = _album_name_from_obj(track)
+    if (not title_key or title_key in _ONLINE_META_UNKNOWN_TITLES or not artists
+            or artists & {"未知歌手", "未知艺术家"} or not album or album == "未知专辑"):
+        return None
+    return title_key, artists, localmatch.song_title_key(album)
+
+
+def _fill_history_local_durations(tracks: list[dict], user_guid: str) -> set[str]:
+    """Use a unique tagged download to recover the duration of a legacy history row."""
+    queries = {}
+    for track in tracks:
+        if _play_history_duration(track):
+            continue
+        identity = _play_history_identity(track)
+        if identity:
+            title = strip_source_tag(track["title"])
+            queries[track["guid"]] = (title, (*identity, 0))
+    db_path = str(CONF.get("music_db") or dailyrec.music_db_path())
+    matches = _saved_folder_matches(db_path, queries, user_guid, allow_missing_duration=True)
+    for track in tracks:
+        match = matches.get(track["guid"])
+        if match:
+            track["duration"] = round(match["duration_s"] * 1000)
+    return set(matches)
+
+
+def _unique_play_history(rows: list[tuple[dict, dict, int]]) -> list[dict]:
+    """Keep the first play's position, replacing its row with the most local copy."""
+    result = []
+    priorities = []
+    groups = {}
+    for track, display, priority in rows:
+        identity = _play_history_identity(track) if isinstance(track, dict) else None
+        duration = _play_history_duration(track) if identity else 0
+        if duration:
+            candidates = groups.setdefault(identity, [])
+            position = next((index for length, index in candidates if abs(length - duration) <= 2), None)
+            if position is not None:
+                if priority > priorities[position]:
+                    result[position] = display
+                    priorities[position] = priority
+                continue
+            candidates.append((duration, len(result)))
+        result.append(display)
+        priorities.append(priority)
+    return result
+
+
 @app.get("/music/api/v1/play-history/list")
 async def play_history_list(request: Request):
     upstream_client = get_upstream_client(request.app)
@@ -19554,17 +19628,29 @@ async def play_history_list(request: Request):
         obj = build_favorite_track_obj(guid, info, created_at=int(it.get("playedAt") or time.time()), template=template)
         obj["isFavorite"] = guid in fav_set
         online_tracks.append(obj)
+    recovered = await asyncio.to_thread(_fill_history_local_durations, online_tracks, user_guid)
     # Playback resolves client GUIDs back to online GUIDs before consulting this cache.
     await _prepare_queue_audio(request, online_tracks)
-    online_tracks = disguise_client_json(online_tracks)
+    local_guids: set[str] = set()
+    rendered = disguise_client_json(online_tracks, user_guid=user_guid, local_guids=local_guids)
 
     seen = {str(x.get("guid")) for x in official if isinstance(x, dict)}
-    merged_online = [t for t in online_tracks if t.get("guid") not in seen]
-    data["list"] = merged_online + official
+    rows = []
+    for track, display in zip(online_tracks, rendered):
+        if display.get("guid") in seen:
+            continue
+        guid = track["guid"]
+        priority = 0
+        if guid in local_guids:
+            priority = 1 if guid in recovered else 2
+        rows.append((track, display, priority))
+    online_count = len(rows)
+    rows.extend((track, track, 3) for track in official)
+    data["list"] = _unique_play_history(rows)
     official_total = data.get("total")
     if not isinstance(official_total, int):
         official_total = len(official)
-    data["total"] = official_total + len(merged_online)
+    data["total"] = official_total + online_count - (len(rows) - len(data["list"]))
     return JSONResponse(content=envelope, headers=headers)
 
 
