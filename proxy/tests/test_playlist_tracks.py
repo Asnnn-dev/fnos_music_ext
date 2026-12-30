@@ -76,6 +76,13 @@ def _add_online_track(client, guid=FAKE_KUWO1, playlist=PL1):
     return client.post("/music/api/v1/playlist/add-track", json={"guid": playlist, "trackGUIDs": [fake]})
 
 
+def _favorite_online_track(client):
+    return client.post(
+        "/music/api/v1/favorite-track/create",
+        json={"trackGUID": fake_official_guid(FAKE_KUWO1)},
+    )
+
+
 def test_add_track_online_authorized():
     """全在线批次：code:0 落盘按歌单分桶，快照带 musicdl 元数据。"""
     app.state.upstream_client = _upstream_authed()
@@ -514,7 +521,8 @@ def test_enabled_playlist_saves_media_to_library_once(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("known_size", [True, False])
-def test_playlist_download_reports_live_progress_and_saved_result(tmp_path, monkeypatch, known_size):
+@pytest.mark.parametrize("trigger", ["playlist", "favorite", "both"])
+def test_download_tasks_report_live_progress_and_saved_result(tmp_path, monkeypatch, known_size, trigger):
     import asyncio
 
     library = tmp_path / "library"
@@ -522,10 +530,12 @@ def test_playlist_download_reports_live_progress_and_saved_result(tmp_path, monk
     monkeypatch.setitem(CONF, "cache_dir", str(tmp_path / "cache"))
     monkeypatch.setitem(CONF, "tee_save_mode", "direct")
     monkeypatch.setitem(CONF, "tee_save_by_user", False)
+    monkeypatch.setitem(CONF, "fav_auto_bind", trigger != "playlist")
     # Another test may have failed a fetch of this same fixture track.
     monkeypatch.setattr(appmod, "_full_fetch_failed", {})
     monkeypatch.setattr(appmod, "_playlist_download_jobs", {})
     monkeypatch.setattr(appmod, "_schedule_library_scan", lambda *args, **kwargs: None)
+    monkeypatch.setattr(appmod, "_register_bind_intent", lambda *args, **kwargs: None)
     app.state.upstream_client = _upstream_authed()
     app.state.musicdl_client = _musicdl_info()
     appmod._write_playlist_download_state("user-a", {
@@ -534,8 +544,12 @@ def test_playlist_download_reports_live_progress_and_saved_result(tmp_path, monk
     payload = b"x" * 2048
     first_written = asyncio.Event()
     resume = asyncio.Event()
+    opens = 0
 
     async def open_media(request, guid, range_header, **kwargs):
+        nonlocal opens
+        opens += 1
+
         async def remaining():
             first_written.set()
             await resume.wait()
@@ -559,17 +573,22 @@ def test_playlist_download_reports_live_progress_and_saved_result(tmp_path, monk
 
     monkeypatch.setattr(appmod, "_open_online_stream", open_media)
     with TestClient(app) as client:
-        assert _add_online_track(client).json()["code"] == 0
+        first_trigger = _add_online_track if trigger == "playlist" else _favorite_online_track
+        assert first_trigger(client).json()["code"] == 0
         client.portal.call(asyncio.wait_for, first_written.wait(), 3)
+        if trigger == "both":
+            assert _add_online_track(client).json()["code"] == 0
         active, = read_tasks(client)
         assert active["state"] == "downloading"
         assert active["bytes_done"] == 1024
         assert active["bytes_total"] == (2048 if known_size else None)
-        assert active["playlists"] == ["粤语"]
+        assert active["favorite"] is (trigger != "playlist")
+        assert active["playlists"] == ([] if trigger == "favorite" else ["粤语"])
         client.portal.call(finish_download)
         saved, = read_tasks(client)
         assert saved["state"] == "saved"
         assert saved["bytes_done"] == 2048
+        assert opens == 1
         _add_online_track(client, playlist="other")
         client.portal.call(finish_watchers)
         existing, saved = read_tasks(client)
@@ -577,13 +596,16 @@ def test_playlist_download_reports_live_progress_and_saved_result(tmp_path, monk
         assert saved["state"] == "saved"
 
 
-def test_playlist_download_reports_failure_when_audio_is_unavailable(tmp_path, monkeypatch):
+@pytest.mark.parametrize("favorite", [False, True])
+def test_download_tasks_report_failure_when_audio_is_unavailable(tmp_path, monkeypatch, favorite):
     import asyncio
 
     monkeypatch.setitem(CONF, "cache_dir", str(tmp_path / "cache"))
     monkeypatch.setitem(CONF, "tee_save_by_user", False)
+    monkeypatch.setitem(CONF, "fav_auto_bind", favorite)
     monkeypatch.setattr(appmod, "_playlist_download_jobs", {})
     monkeypatch.setattr(appmod, "_full_fetch_failed", {})
+    monkeypatch.setattr(appmod, "_register_bind_intent", lambda *args, **kwargs: None)
     app.state.upstream_client = _upstream_authed()
     app.state.musicdl_client = _musicdl_info()
     appmod._write_playlist_download_state("user-a", {"playlists": {PL1: "粤语"}, "enabled": [PL1]})
@@ -596,11 +618,26 @@ def test_playlist_download_reports_failure_when_audio_is_unavailable(tmp_path, m
 
     monkeypatch.setattr(appmod, "_open_online_stream", unavailable)
     with TestClient(app) as client:
-        assert _add_online_track(client).json()["code"] == 0
+        trigger = _favorite_online_track if favorite else _add_online_track
+        assert trigger(client).json()["code"] == 0
         client.portal.call(finish_watchers)
         status, result = client.portal.call(
             appmod._maintenance_request, "GET", appmod.PLAYLIST_DOWNLOAD_TASKS_PATH, {})
     assert status == 200
     job, = result["tasks"]
+    assert job["favorite"] is favorite
     assert job["state"] == "failed"
     assert job["finished_at"] is not None
+
+
+def test_favorite_without_automatic_download_creates_no_task(monkeypatch):
+    monkeypatch.setitem(CONF, "fav_auto_bind", False)
+    monkeypatch.setattr(appmod, "_playlist_download_jobs", {})
+    app.state.upstream_client = _upstream_authed()
+    app.state.musicdl_client = _musicdl_info()
+    with TestClient(app) as client:
+        assert _favorite_online_track(client).json()["code"] == 0
+        status, result = client.portal.call(
+            appmod._maintenance_request, "GET", appmod.PLAYLIST_DOWNLOAD_TASKS_PATH, {})
+    assert status == 200
+    assert result["tasks"] == []

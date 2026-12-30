@@ -6546,7 +6546,10 @@ function playlistTaskBytes(bytes) {
 function playlistTaskRow(task) {
   const label = playlistTaskLabels[task.state] || "状态未知";
   const time = playlistTaskTime.format(new Date((task.finished_at || task.started_at) * 1000));
-  const byline = [task.artist, "歌单 · " + task.playlists.join("、"), time].filter(Boolean).join("  ·  ");
+  const sources = [];
+  if (task.favorite) sources.push("红心收藏");
+  if (task.playlists.length) sources.push("歌单 · " + task.playlists.join("、"));
+  const byline = [task.artist, ...sources, time].filter(Boolean).join("  ·  ");
   let detail = task.message ? '<p class="hint playlist-task-detail">' + escapeHtml(task.message) + "</p>" : "";
   if (task.state === "downloading") {
     const bytes = playlistTaskBytes(task.bytes_done);
@@ -6558,6 +6561,8 @@ function playlistTaskRow(task) {
     } else {
       detail = '<p class="hint playlist-task-detail">已下载 ' + bytes + "</p>";
     }
+  } else if (task.state === "saved" && task.bytes_done > 0) {
+    detail = '<p class="hint playlist-task-detail">' + playlistTaskBytes(task.bytes_done) + "</p>";
   }
   const row = document.createElement("li");
   row.className = "playlist-task-row";
@@ -6598,7 +6603,7 @@ function renderPlaylistDownloadTasks() {
   if (playlistTasks === null) return;
   const keywords = playlistTaskSearch.split(/\s+/).filter(Boolean);
   const matches = playlistTasks.filter((task) => {
-    const fields = [task.title, task.artist, ...task.playlists].map(
+    const fields = [task.title, task.artist, task.favorite ? "红心收藏" : "", ...task.playlists].map(
       (field) => String(field ?? "").normalize("NFKC").toLowerCase()
     );
     return keywords.every((word) => fields.some((field) => field.includes(word)));
