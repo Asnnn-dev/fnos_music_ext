@@ -64,7 +64,7 @@ try:
     from .direct_play import DirectMediaTarget, DirectTargetBindings, FileTargetBindings
     from .scan_auth import ScanAdminSession, ScanAuthError, authx_header
     from . import localrecommend as localrec
-    from . import localmatch, musicdb
+    from . import download_history, localmatch, musicdb
     from . import artist_identity
     from . import music_compat
     from .maintenance_socket import (
@@ -93,7 +93,7 @@ try:
         render_env, resolve_musicdl_official_search, write_env_atomic,
     )
     from .fnlog import diag as fn_diag
-    from .fnlog import env_snapshot_lines, purge_stale, redact, setup_logging, write_env_snapshot
+    from .fnlog import env_snapshot_lines, log_dir, purge_stale, redact, setup_logging, write_env_snapshot
     from .fscheck import probe_dir_writable as _probe_dir_writable
     from .version import get_version
 except ImportError:  # uvicorn --app-dir proxy
@@ -101,7 +101,7 @@ except ImportError:  # uvicorn --app-dir proxy
     from direct_play import DirectMediaTarget, DirectTargetBindings, FileTargetBindings  # type: ignore
     from scan_auth import ScanAdminSession, ScanAuthError, authx_header  # type: ignore
     import localrecommend as localrec
-    import localmatch, musicdb  # type: ignore
+    import download_history, localmatch, musicdb  # type: ignore
     import artist_identity  # type: ignore
     import music_compat  # type: ignore
     from maintenance_socket import (
@@ -130,7 +130,7 @@ except ImportError:  # uvicorn --app-dir proxy
         render_env, resolve_musicdl_official_search, write_env_atomic,
     )
     from fnlog import diag as fn_diag  # type: ignore
-    from fnlog import env_snapshot_lines, purge_stale, redact, setup_logging, write_env_snapshot  # type: ignore
+    from fnlog import env_snapshot_lines, log_dir, purge_stale, redact, setup_logging, write_env_snapshot  # type: ignore
     from fscheck import probe_dir_writable as _probe_dir_writable  # type: ignore
     from version import get_version  # type: ignore
 
@@ -7126,7 +7126,9 @@ async def _maintenance_request(method: str, path: str, body: dict) -> tuple[int,
     if path == PLAYLIST_DOWNLOAD_PATH:
         return await _manage_playlist_downloads(method, body)
     if method == "GET" and path == PLAYLIST_DOWNLOAD_TASKS_PATH:
-        return 200, {"ok": True, "tasks": list(reversed(_playlist_download_jobs.values()))}
+        recent = await asyncio.to_thread(_download_history.recent)
+        active = [dict(job) for job in reversed(_playlist_download_jobs.values()) if not job["finished_at"]]
+        return 200, {"ok": True, "tasks": active + recent}
     if method == "GET":
         if path == "/api/diagnostics/status":
             return 200, await _proxy_diagnostic_status()
@@ -15949,7 +15951,7 @@ _playlist_download_jobs: OrderedDict[str, dict] = OrderedDict()
 _playlist_download_active: dict[tuple[str, str], dict] = {}
 _playlist_download_observers: dict[object, list[dict]] = {}
 _playlist_download_watchers: set[asyncio.Task] = set()
-_PLAYLIST_DOWNLOAD_RECENT = 50
+_download_history = download_history.DownloadHistory(Path(_HOME) / download_history.STATE_FILE, log_dir())
 
 
 def _update_download_progress(key: object, state: str, written: int,
@@ -15963,12 +15965,6 @@ def _playlist_download_is_saved(guid: str, user_guid: str) -> bool:
         return bool(find_saved_user_file(guid, user_guid))
     path = find_cache_file(guid)
     return bool(path and not _is_rolling_cache_stem(path, guid))
-
-
-def _prune_playlist_download_jobs() -> None:
-    recent = [key for key, job in _playlist_download_jobs.items() if job["finished_at"]]
-    for key in recent[:-_PLAYLIST_DOWNLOAD_RECENT]:
-        del _playlist_download_jobs[key]
 
 
 async def _watch_download_task(request: Request, guid: str, user_guid: str,
@@ -16015,7 +16011,10 @@ async def _watch_download_task(request: Request, guid: str, user_guid: str,
         observers.remove(job)
         if not observers:
             del _playlist_download_observers[key]
-        _prune_playlist_download_jobs()
+        try:
+            await asyncio.to_thread(_download_history.record, job)
+        finally:
+            _playlist_download_jobs.pop(job["id"], None)
 
 
 def _queue_download_task(request: Request, guid: str, user_guid: str, track: dict,

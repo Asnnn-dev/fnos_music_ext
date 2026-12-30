@@ -45,6 +45,14 @@ def _isolate_online_playback(monkeypatch):
     monkeypatch.setattr(pa.pbc, "_RESUME_FILES", {})
 
 
+@pytest.fixture(autouse=True)
+def _isolate_download_history(tmp_path, monkeypatch):
+    from proxy import app as pa
+    from proxy.download_history import DownloadHistory
+
+    monkeypatch.setattr(pa, "_download_history", DownloadHistory(tmp_path / "download-history.json"))
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _share_tls_context():
     """复用一份 CA 上下文，避免每次 httpx.AsyncClient 重新解析证书库。
