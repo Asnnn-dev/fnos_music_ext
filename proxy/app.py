@@ -9425,11 +9425,17 @@ def stream_tee_response(
         tee_active_token = False
         trigger_headers = scan_headers_factory() if scan_headers_factory is not None else {}
         save_scope = _storage_scope(trigger_headers) if CONF.get("tee_save_by_user") else ""
+        task_key = _save_task_key(guid, save_scope)
         upstream_aborted = False
+
+        def report_progress(state: str) -> None:
+            if _tee_active.get(task_key) == 1 and task_key not in _full_fetch_tasks:
+                _update_download_progress(task_key, state, written, expected)
 
         async def finish_save(path: str) -> None:
             retry_corrupt = False
             try:
+                report_progress("saving")
                 info = pre_info
                 save_user = ""
                 if user_task is not None:
@@ -9553,6 +9559,8 @@ def stream_tee_response(
                         logger.warning("tee disk write failed for %s: %s", guid, type(disk_exc).__name__)
                         _abandon_tee_part()
                 written += len(first_chunk)
+                if fp:
+                    report_progress("downloading")
                 yield first_chunk
             try:
                 async for chunk in iterator:
@@ -9566,6 +9574,8 @@ def stream_tee_response(
                                 logger.warning("tee disk write failed for %s: %s", guid, type(disk_exc).__name__)
                                 _abandon_tee_part()
                         written += len(chunk)
+                        if fp:
+                            report_progress("downloading")
                         yield chunk
             except Exception as exc:
                 # An aborted stream must not enter the cache, but it must leave
@@ -10564,7 +10574,7 @@ async def _full_fetch_download(guid: str, cred_headers: dict, force_mp3: bool = 
         length = resp.headers.get("content-length", "")
         if length.isdigit():
             expected = int(length)
-        _update_playlist_fetch_progress(task_key, "downloading", 0, expected)
+        _update_download_progress(task_key, "downloading", 0, expected)
         # staged 模式下先落本地暂存区，完整下载并加工后再一次性写入目标目录
         directory = staged_dir() if (use_staged_save() or CONF.get("tee_save_by_user")) else tee_save_dir()
         os.makedirs(directory, exist_ok=True)
@@ -10574,15 +10584,15 @@ async def _full_fetch_download(guid: str, cred_headers: dict, force_mp3: bool = 
             if first:
                 fp.write(first)
                 written += len(first)
-                _update_playlist_fetch_progress(task_key, "downloading", written, expected)
+                _update_download_progress(task_key, "downloading", written, expected)
             async for chunk in chunks:
                 if chunk:
                     fp.write(chunk)
                     written += len(chunk)
-                    _update_playlist_fetch_progress(task_key, "downloading", written, expected)
+                    _update_download_progress(task_key, "downloading", written, expected)
         if written < 1024 or (expected is not None and written != expected):
             raise RuntimeError(f"size mismatch written={written} expected={expected}")
-        _update_playlist_fetch_progress(task_key, "saving", written, expected)
+        _update_download_progress(task_key, "saving", written, expected)
         info = await _info_for_background_save(fake_request, guid, info)
         ext = ext or (info or {}).get("ext") or "mp3"
         if ext in _LOSSLESS_EXTS:
@@ -10768,7 +10778,7 @@ async def _ensure_user_saved_task(guid: str, headers: dict, gate_key: str | None
         if not source:
             source = _find_user_retry_file(guid, _storage_scope(headers))
         if source and os.path.getsize(source) > 0:
-            _update_playlist_fetch_progress(_save_task_key(guid, _storage_scope(headers)), "saving", 0, None)
+            _update_download_progress(_save_task_key(guid, _storage_scope(headers)), "saving", 0, None)
             await _copy_saved_audio_for_user(guid, user_guid, source, headers)
             return
         _register_background_fetch(
@@ -10881,18 +10891,23 @@ async def _resume_part_download(guid: str, part: str, written: int, expected: in
         total = int(match.group(3))
         if total <= 0 or (expected is not None and total != expected):
             return False
+        task_key = _save_task_key(guid, task_scope)
+        _update_download_progress(task_key, "downloading", written, total)
         append_written = 0
         with open(part, "ab") as fp:
             if first:
                 fp.write(first)
                 append_written += len(first)
+                _update_download_progress(task_key, "downloading", written + append_written, total)
             async for chunk in chunks:
                 if chunk:
                     fp.write(chunk)
                     append_written += len(chunk)
+                    _update_download_progress(task_key, "downloading", written + append_written, total)
         final_size = written + append_written
         if final_size < 1024 or final_size != total:
             raise RuntimeError(f"resume size mismatch final={final_size} total={total}")
+        _update_download_progress(task_key, "saving", final_size, total)
         info = await _info_for_background_save(fake_request, guid, info)
         resolved_ext = ext or stream_ext or (info or {}).get("ext") or "mp3"
         if CONF.get("tee_save_by_user"):
@@ -15209,6 +15224,8 @@ async def favorite_track_create(request: Request):
 
     # 重新收藏是一次新的绑定意图：清掉此前等待入库超时攒下的退避（issue #180）
     _clear_bind_backoff(user_guid, guid)
+    if autobind and is_authed and user_guid not in ("", "shared"):
+        _queue_download_task(request, guid, user_guid, track_obj)
     _register_fav_autobind(request, guid, user_guid)
     return JSONResponse(content={"code": 0, "msg": "", "data": None})
 
@@ -15926,8 +15943,8 @@ def _start_playlist_download(request: Request, guid: str) -> None:
         _register_background_fetch(request, guid, None)
 
 
-# Only playlist-triggered tasks are exposed here. The existing download paths
-# still own fetch, directory selection, deduplication, and media validation.
+# The task list observes the existing save paths for enabled playlists and
+# explicit favorites. Those paths still own fetching and saving the audio.
 _playlist_download_jobs: OrderedDict[str, dict] = OrderedDict()
 _playlist_download_active: dict[tuple[str, str], dict] = {}
 _playlist_download_observers: dict[object, list[dict]] = {}
@@ -15935,8 +15952,8 @@ _playlist_download_watchers: set[asyncio.Task] = set()
 _PLAYLIST_DOWNLOAD_RECENT = 50
 
 
-def _update_playlist_fetch_progress(key: object, state: str, written: int,
-                                    total: int | None) -> None:
+def _update_download_progress(key: object, state: str, written: int,
+                              total: int | None) -> None:
     for job in _playlist_download_observers.get(key, ()):
         job.update(state=state, bytes_done=written, bytes_total=total)
 
@@ -15954,7 +15971,8 @@ def _prune_playlist_download_jobs() -> None:
         del _playlist_download_jobs[key]
 
 
-async def _watch_playlist_download(request: Request, guid: str, user_guid: str, job: dict) -> None:
+async def _watch_download_task(request: Request, guid: str, user_guid: str,
+                               job: dict, *, start_playlist: bool) -> None:
     headers = copy_incoming_headers(request)
     scope = _storage_scope(headers) if CONF.get("tee_save_by_user") else ""
     key = _save_task_key(guid, scope)
@@ -15964,7 +15982,8 @@ async def _watch_playlist_download(request: Request, guid: str, user_guid: str, 
         if _playlist_download_is_saved(guid, user_guid):
             job["state"] = "existing"
             return
-        _start_playlist_download(request, guid)
+        if start_playlist:
+            _start_playlist_download(request, guid)
         while True:
             worker = _ensure_user_save_tasks.get(key)
             if worker is None or worker.done():
@@ -15972,7 +15991,9 @@ async def _watch_playlist_download(request: Request, guid: str, user_guid: str, 
             if worker is not None and not worker.done():
                 await asyncio.shield(worker)
                 continue
-            if key in _rolling_promote_active or (key in _tee_active and CONF.get("tee_save_enabled")):
+            if key in _rolling_promote_active or (
+                key in _tee_active and (job["favorite"] or CONF.get("tee_save_enabled"))
+            ):
                 if job["state"] == "preparing":
                     job["state"] = "saving"
                 await asyncio.sleep(0.25)
@@ -15987,7 +16008,7 @@ async def _watch_playlist_download(request: Request, guid: str, user_guid: str, 
         raise
     except Exception as exc:
         job.update(state="failed", message="下载遇到错误，可查看运行日志")
-        logger.warning("Playlist download tracking failed: %s", type(exc).__name__)
+        logger.warning("Download tracking failed: %s", type(exc).__name__)
     finally:
         job["finished_at"] = time.time()
         _playlist_download_active.pop((user_guid, guid), None)
@@ -15997,24 +16018,29 @@ async def _watch_playlist_download(request: Request, guid: str, user_guid: str, 
         _prune_playlist_download_jobs()
 
 
-def _queue_playlist_download(request: Request, guid: str, user_guid: str,
-                             playlist_name: str, track: dict) -> None:
+def _queue_download_task(request: Request, guid: str, user_guid: str, track: dict,
+                         *, playlist_name: str | None = None) -> None:
     key = (user_guid, guid)
     current = _playlist_download_active.get(key)
     if current is not None:
-        if playlist_name not in current["playlists"]:
+        if playlist_name is None:
+            current["favorite"] = True
+        elif playlist_name not in current["playlists"]:
             current["playlists"].append(playlist_name)
         return
     title, artist, _ = _tag_fields(track)
     job = {
         "id": uuid4().hex, "title": title or "未知歌曲", "artist": artist,
-        "playlists": [playlist_name], "state": "preparing",
+        "playlists": [playlist_name] if playlist_name else [],
+        "favorite": playlist_name is None, "state": "preparing",
         "bytes_done": 0, "bytes_total": None, "started_at": time.time(),
         "finished_at": None,
     }
     _playlist_download_jobs[job["id"]] = job
     _playlist_download_active[key] = job
-    watcher = asyncio.create_task(_watch_playlist_download(request, guid, user_guid, job))
+    watcher = asyncio.create_task(_watch_download_task(
+        request, guid, user_guid, job, start_playlist=playlist_name is not None,
+    ))
     _playlist_download_watchers.add(watcher)
     watcher.add_done_callback(_playlist_download_watchers.discard)
 
@@ -16197,7 +16223,7 @@ async def playlist_add_track(request: Request):
             _register_fav_autobind(request, g, user_guid, playlist_guid=playlist_guid)
     if selected_playlist:
         for g in added:
-            _queue_playlist_download(request, g, user_guid, selected_playlist, snapshots[g])
+            _queue_download_task(request, g, user_guid, snapshots[g], playlist_name=selected_playlist)
 
     return JSONResponse(content={"code": 0, "msg": "", "data": None})
 

@@ -730,8 +730,9 @@ async def _lx_ensure_ready(request: Request, *, timeout: float = 0.0,
     async def states():
         budget = remaining()
         try:
+            # 只读查询到期后可直接返回，子进程仍受自己的 timeout 约束。
             result = await asyncio.wait_for(
-                run_in_threadpool(supervisor_status, timeout=budget), budget)
+                asyncio.to_thread(supervisor_status, timeout=budget), budget)
         except asyncio.TimeoutError:
             raise
         except Exception as exc:
