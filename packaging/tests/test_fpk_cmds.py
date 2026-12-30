@@ -812,6 +812,8 @@ def test_upgrade_init_backup_ignores_caller_cwd_env_bak(sb, tmp_path):
     daily = repo / "config" / "qq-daily"
     daily.mkdir(parents=True)
     (daily / "attempts.jsonl").write_text('{"attempt":1,"result":"success"}\n', encoding="utf-8")
+    history = repo / "config" / "download-history.json"
+    history.write_text('[{"state":"saved"}]\n', encoding="utf-8")
     sb.add_systemctl()
     decoy = tmp_path / "decoy-cwd"
     decoy.mkdir()
@@ -840,10 +842,12 @@ def test_upgrade_init_backup_ignores_caller_cwd_env_bak(sb, tmp_path):
     for name in state_files:
         assert name in listing.splitlines()
     assert "config/qq-daily/attempts.jsonl" in listing.splitlines()
+    assert "config/download-history.json" in listing.splitlines()
     # 模拟应用中心替换 target 后再恢复，验证备份清单中的数据能真正读回。
     for name in (*state_dirs, "sources-data", "play_history"):
         shutil.rmtree(repo / name)
     shutil.rmtree(daily)
+    history.unlink()
     for name in (*state_files, ".env", ".env.bak.20260101000000"):
         (repo / name).unlink()
     restored = sb.run("upgrade_callback")
@@ -851,6 +855,7 @@ def test_upgrade_init_backup_ignores_caller_cwd_env_bak(sb, tmp_path):
     assert (repo / ".env").read_text(encoding="utf-8") == original_env
     assert (repo / "sources-data" / "keep.txt").read_text(encoding="utf-8") == "data"
     assert (repo / "play_history" / "u.json").read_text(encoding="utf-8") == "[]"
+    assert history.read_text(encoding="utf-8") == '[{"state":"saved"}]\n'
     for name in state_dirs:
         assert (repo / name / "state.txt").read_text(encoding="utf-8") == name
     for name in state_files:

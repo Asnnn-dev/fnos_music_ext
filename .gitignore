@@ -58,3 +58,4 @@ packaging/fpk/.build/
 openspec/
 node_modules/
 /config/sidebar-order/
+/config/download-history.json

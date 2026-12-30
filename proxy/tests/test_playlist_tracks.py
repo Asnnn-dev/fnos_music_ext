@@ -594,6 +594,10 @@ def test_download_tasks_report_live_progress_and_saved_result(tmp_path, monkeypa
         existing, saved = read_tasks(client)
         assert existing["state"] == "existing"
         assert saved["state"] == "saved"
+        # A fresh store represents the next process reading the same results.
+        monkeypatch.setattr(appmod, "_download_history", appmod.download_history.DownloadHistory(
+            appmod._download_history.path))
+        assert read_tasks(client) == [existing, saved]
 
 
 @pytest.mark.parametrize("favorite", [False, True])
